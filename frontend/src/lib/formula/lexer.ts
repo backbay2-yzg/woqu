@@ -40,6 +40,7 @@ export function tokenize(input: string): Token[] {
           const next = input[i + 1];
           if (next === 'n') str += '\n';
           else if (next === 't') str += '\t';
+          else if (next === 'r') str += '\r';
           else str += next;
           i += 2;
           continue;
@@ -75,6 +76,21 @@ export function tokenize(input: string): Token[] {
           i++;
         } else {
           break;
+        }
+      }
+      // Scientific notation (e.g. 1e5, 2.5e-3)
+      if (i < input.length && (input[i] === 'e' || input[i] === 'E')) {
+        let expLookahead = i + 1;
+        if (expLookahead < input.length && (input[expLookahead] === '+' || input[expLookahead] === '-')) {
+          expLookahead++;
+        }
+        if (expLookahead < input.length && /[0-9]/.test(input[expLookahead])) {
+          numStr += input.slice(i, expLookahead);
+          i = expLookahead;
+          while (i < input.length && /[0-9]/.test(input[i])) {
+            numStr += input[i];
+            i++;
+          }
         }
       }
       tokens.push({ type: 'NUMBER', value: numStr, pos: start });
@@ -127,6 +143,9 @@ export function tokenize(input: string): Token[] {
       continue;
     }
 
+    if (ch === '=') {
+      throw new Error(`不支持单个 "="，请使用 "==" 进行相等比较 (位置 ${i + 1})`);
+    }
     throw new Error(`无法识别的字符 "${ch}" (位置 ${i + 1})`);
   }
 

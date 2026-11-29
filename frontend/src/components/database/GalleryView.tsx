@@ -1,5 +1,6 @@
 import React from 'react';
 import { Plus } from 'lucide-react';
+import { isSafeImageSrc } from '@/lib/markdown';
 import type { DatabaseFull, Page, PropertySchema } from '@/types';
 import { formatCellString } from './dbHelpers';
 
@@ -45,7 +46,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
           className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60 overflow-hidden hover:shadow-lg transition cursor-pointer flex flex-col"
         >
           <div className="h-28 bg-gradient-to-br from-slate-50 via-blue-50/40 to-indigo-50/50 dark:from-zinc-800/80 dark:via-zinc-800 dark:to-zinc-900 p-3.5 overflow-hidden border-b border-slate-100 dark:border-zinc-800">
-            {row.cover_url ? (
+            {row.cover_url && isSafeImageSrc(row.cover_url) ? (
               <img src={row.cover_url} alt={row.title} className="w-full h-full object-cover rounded-lg" />
             ) : (
               <div className="text-xs text-slate-500 dark:text-zinc-400 line-clamp-4 leading-relaxed">

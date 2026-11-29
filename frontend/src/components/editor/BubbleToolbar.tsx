@@ -12,6 +12,7 @@ import {
   Underline,
   Send,
 } from 'lucide-react';
+import { isSafeHref } from '@/lib/markdown';
 import type { AIPromptTemplate } from '@/types';
 
 export interface SelectionSnapshot {
@@ -46,6 +47,7 @@ export const BubbleToolbar: React.FC<BubbleToolbarProps> = ({
   const [customPrompt, setCustomPrompt] = useState('');
   const [linkInputOpen, setLinkInputOpen] = useState(false);
   const [linkUrl, setLinkUrl] = useState('');
+  const [linkError, setLinkError] = useState<string | null>(null);
 
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   const aiMenuOpenRef = useRef(aiMenuOpen);
@@ -82,7 +84,7 @@ export const BubbleToolbar: React.FC<BubbleToolbarProps> = ({
       const minTop = Math.min(start.top, end.top);
       const maxBottom = Math.max(start.bottom, end.bottom);
 
-      const safeLeft = Math.min(Math.max(175, midX), window.innerWidth - 175);
+      const safeLeft = Math.min(Math.max(190, midX), window.innerWidth - 190);
       const safeTop = minTop > 56 ? minTop - 46 : Math.min(maxBottom + 8, window.innerHeight - 56);
 
       setPos({
@@ -118,8 +120,11 @@ export const BubbleToolbar: React.FC<BubbleToolbarProps> = ({
       if (toolbarRef.current && target && toolbarRef.current.contains(target)) {
         return;
       }
+      aiMenuOpenRef.current = false;
+      linkInputOpenRef.current = false;
       setAiMenuOpen(false);
       setLinkInputOpen(false);
+      setLinkError(null);
       if (editor.isDestroyed || editor.state.selection.empty) {
         setPos(null);
       }
@@ -146,16 +151,52 @@ export const BubbleToolbar: React.FC<BubbleToolbarProps> = ({
   }
 
   const snapshot: SelectionSnapshot = { from: pos.from, to: pos.to, text: pos.text };
+  const openUpward = typeof window !== 'undefined' && window.innerHeight - pos.top < 320;
+  const popoverVerticalCls = openUpward ? 'bottom-11' : 'top-11';
+  const effectiveTemplates =
+    promptTemplates.length > 0
+      ? promptTemplates
+      : [
+          {
+            id: 'fallback_polish',
+            name: '润色文字',
+            category: 'writing',
+            icon: '✨',
+            system_prompt:
+              '你是专业中文编辑，请润色用户选中的文字，使表达更流畅精准、逻辑清晰，保留原意。直接返回修改后的文本，不要加额外解释。',
+            user_prompt_template: '请润色以下文本：\n\n{{selection}}',
+            is_builtin: true,
+            position: 1,
+            created_at: '',
+          },
+        ];
 
   const handleApplyLink = () => {
+    const trimmed = linkUrl.trim();
     const chain = editor.chain().focus().setTextSelection({ from: pos.from, to: pos.to });
-    if (!linkUrl.trim()) {
+    if (!trimmed) {
       chain.unsetLink().run();
-    } else {
-      chain.setLink({ href: linkUrl.trim() }).run();
+      setLinkError(null);
+      setLinkInputOpen(false);
+      setLinkUrl('');
+      return;
     }
+    if (!isSafeHref(trimmed)) {
+      setLinkError('仅支持 http://、https://、/、# 或 mailto: 链接');
+      return;
+    }
+    chain.setLink({ href: trimmed }).run();
+    setLinkError(null);
     setLinkInputOpen(false);
     setLinkUrl('');
+  };
+
+  const submitCustomPrompt = () => {
+    if (!customPrompt.trim()) return;
+    setAiMenuOpen(false);
+    setPos(null);
+    onRunAiPrompt(customPrompt.trim(), '', customPrompt.trim(), snapshot);
+    setCustomPrompt('');
   };
 
   return createPortal(
@@ -172,7 +213,9 @@ export const BubbleToolbar: React.FC<BubbleToolbarProps> = ({
             setAiMenuOpen((v) => !v);
             setLinkInputOpen(false);
           }}
-          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-medium bg-gradient-to-r from-purple-50 to-indigo-50 dark:from-purple-950/60 dark:to-indigo-950/60 text-purple-700 dark:text-purple-300 hover:from-purple-100 hover:to-indigo-100 transition mr-1 whitespace-nowrap"
+          className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-medium bg-gradient-to-r from-purple-50 to-indigo-50 dark:from-purple-950/60 dark:to-indigo-950/60 text-purple-700 dark:text-purple-300 hover:from-purple-100 hover:to-indigo-100 transition mr-1 whitespace-nowrap ${
+            aiMenuOpen ? 'ring-2 ring-purple-400/70 from-purple-100 to-indigo-100 dark:from-purple-900/70 dark:to-indigo-900/70' : ''
+          }`}
         >
           <Sparkles className="w-3.5 h-3.5" />
           AI 优化
@@ -226,6 +269,7 @@ export const BubbleToolbar: React.FC<BubbleToolbarProps> = ({
           active={editor.isActive('link')}
           onClick={() => {
             setLinkUrl((editor.getAttributes('link').href as string) || '');
+            setLinkError(null);
             setLinkInputOpen((v) => !v);
             setAiMenuOpen(false);
           }}
@@ -235,39 +279,49 @@ export const BubbleToolbar: React.FC<BubbleToolbarProps> = ({
         </ToolBtn>
 
         {linkInputOpen && (
-          <div className="absolute left-0 top-11 z-50 w-72 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-2xl p-2 flex gap-1.5">
-            <input
-              autoFocus
-              type="url"
-              value={linkUrl}
-              onChange={(e) => setLinkUrl(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && handleApplyLink()}
-              placeholder="输入链接 https://..."
-              className="flex-1 rounded-lg border border-slate-200 dark:border-zinc-700 bg-transparent px-2.5 py-1 text-xs outline-none"
-            />
-            <button
-              type="button"
-              onClick={handleApplyLink}
-              className="px-2.5 py-1 rounded-lg bg-blue-600 text-white text-xs"
-            >
-              确定
-            </button>
+          <div className={`absolute left-0 ${popoverVerticalCls} z-50 w-72 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-2xl p-2 space-y-1`}>
+            <div className="flex gap-1.5">
+              <input
+                autoFocus
+                type="url"
+                value={linkUrl}
+                onChange={(e) => {
+                  setLinkUrl(e.target.value);
+                  if (linkError) setLinkError(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                    e.preventDefault();
+                    handleApplyLink();
+                  }
+                }}
+                placeholder="输入链接 https://..."
+                className="flex-1 rounded-lg border border-slate-200 dark:border-zinc-700 bg-transparent px-2.5 py-1 text-xs outline-none"
+              />
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={handleApplyLink}
+                className="px-2.5 py-1 rounded-lg bg-blue-600 text-white text-xs"
+              >
+                确定
+              </button>
+            </div>
+            {linkError && <div className="text-[11px] text-rose-500 px-1">{linkError}</div>}
           </div>
         )}
 
         {aiMenuOpen && (
-          <div className="absolute left-0 top-11 z-50 w-72 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-2xl p-2 space-y-1.5">
+          <div className={`absolute left-0 ${popoverVerticalCls} z-50 w-72 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-2xl p-2 space-y-1.5`}>
             <div className="flex gap-1.5 pb-1.5 border-b border-slate-100 dark:border-zinc-800">
               <input
                 type="text"
                 value={customPrompt}
                 onChange={(e) => setCustomPrompt(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && customPrompt.trim()) {
-                    setAiMenuOpen(false);
-                    setPos(null);
-                    onRunAiPrompt(customPrompt.trim(), '', customPrompt.trim(), snapshot);
-                    setCustomPrompt('');
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229 && customPrompt.trim()) {
+                    e.preventDefault();
+                    submitCustomPrompt();
                   }
                 }}
                 placeholder="自定义指令（如：改成小红书风格）..."
@@ -275,20 +329,15 @@ export const BubbleToolbar: React.FC<BubbleToolbarProps> = ({
               />
               <button
                 type="button"
-                onClick={() => {
-                  if (!customPrompt.trim()) return;
-                  setAiMenuOpen(false);
-                  setPos(null);
-                  onRunAiPrompt(customPrompt.trim(), '', customPrompt.trim(), snapshot);
-                  setCustomPrompt('');
-                }}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={submitCustomPrompt}
                 className="p-1.5 rounded-lg bg-purple-600 text-white hover:bg-purple-700"
               >
                 <Send className="w-3.5 h-3.5" />
               </button>
             </div>
             <div className="max-h-56 overflow-y-auto space-y-0.5">
-              {promptTemplates.map((pt) => (
+              {effectiveTemplates.map((pt) => (
                 <button
                   key={pt.id}
                   type="button"

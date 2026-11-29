@@ -1,9 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Plus, Trash2, X } from 'lucide-react';
 import { api } from '@/lib/api';
 import { evaluateFormula, FORMULA_FUNCTION_DOCS, validateFormula } from '@/lib/formula';
-import { ROLLUP_AGGREGATION_OPTIONS } from '@/lib/rollup';
+import { computeRollup, ROLLUP_AGGREGATION_OPTIONS } from '@/lib/rollup';
+import { useAppStore } from '@/stores/appStore';
 import type { DatabaseMeta, Page, PropertySchema, PropertyType } from '@/types';
+import { buildRelatedDBMap } from './dbHelpers';
 
 const PROPERTY_TYPE_OPTIONS: Array<{ value: PropertyType; label: string }> = [
   { value: 'text', label: '文本' },
@@ -40,27 +42,51 @@ export const PropertyEditorModal: React.FC<PropertyEditorModalProps> = ({
   onClose,
   onSaveSchema,
 }) => {
+  const relatedDatabases = useAppStore((s) => s.relatedDatabases);
   const [schema, setSchema] = useState<PropertySchema[]>(database.schema);
   const [selectedId, setSelectedId] = useState<string>(database.schema[0]?.id || '');
   const [allDBs, setAllDBs] = useState<DatabaseMeta[]>([]);
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const wasOpenRef = useRef(false);
+  const prevDbIdRef = useRef(database.id);
+
+  useEffect(() => {
+    const justOpened = open && !wasOpenRef.current;
+    const dbChanged = open && prevDbIdRef.current !== database.id;
+    wasOpenRef.current = open;
+    prevDbIdRef.current = database.id;
+    if (!open) return;
+    if (justOpened || dbChanged) {
+      setSchema(database.schema);
+      setSelectedId(database.schema[0]?.id || '');
+      setSaveError(null);
+      api.listDatabases().then(setAllDBs).catch(() => {});
+    }
+  }, [open, database]);
 
   useEffect(() => {
     if (!open) return;
-    setSchema(database.schema);
-    setSelectedId(database.schema[0]?.id || '');
-    api.listDatabases().then(setAllDBs).catch(() => {});
-  }, [open, database]);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
 
   if (!open) return null;
 
   const activeProp = schema.find((p) => p.id === selectedId);
   const updateProp = (patch: Partial<PropertySchema>) => {
+    setSaveError(null);
     setSchema((prev) => prev.map((p) => (p.id === selectedId ? { ...p, ...patch } : p)));
   };
 
   const addProperty = () => {
-    const id = `prop_${Date.now().toString(36)}`;
+    const id = `prop_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     const next: PropertySchema = {
       id,
       name: `新字段 ${schema.length}`,
@@ -86,14 +112,29 @@ export const PropertyEditorModal: React.FC<PropertyEditorModalProps> = ({
       ? validateFormula(activeProp.formula_expression)
       : null;
 
+  const relMap = buildRelatedDBMap(relatedDatabases);
   const formulaPreview =
     activeProp?.type === 'formula' && activeProp.formula_expression && sampleRow && !formulaErr
-      ? evaluateFormula(activeProp.formula_expression, { row: sampleRow, schema }).formatted
+      ? evaluateFormula(activeProp.formula_expression, {
+          row: sampleRow,
+          schema,
+          allDatabases: relMap,
+          resolveRollup: (rp, visiting) => computeRollup(sampleRow, rp, schema, relMap, visiting).raw,
+        }).formatted
       : null;
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4">
-      <div className="w-full max-w-3xl rounded-2xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={`字段结构管理 — ${database.title}`}
+      onClick={onClose}
+      className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-3xl rounded-2xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-2xl overflow-hidden flex flex-col max-h-[85vh]"
+      >
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-200 dark:border-zinc-800">
           <h3 className="font-semibold text-sm">字段结构管理 — {database.title}</h3>
           <button type="button" onClick={onClose} className="p-1 rounded hover:bg-slate-100 dark:hover:bg-zinc-800">
@@ -239,7 +280,11 @@ export const PropertyEditorModal: React.FC<PropertyEditorModalProps> = ({
                         updateProp({
                           options: [
                             ...(activeProp.options || []),
-                            { id: `opt_${Date.now()}`, name: '新选项', color: 'blue' },
+                            {
+                              id: `opt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                              name: '新选项',
+                              color: 'blue',
+                            },
                           ],
                         })
                       }
@@ -256,7 +301,12 @@ export const PropertyEditorModal: React.FC<PropertyEditorModalProps> = ({
                       <label className="block text-xs font-medium text-slate-500 mb-1">关联目标数据库</label>
                       <select
                         value={activeProp.relation_database_id || ''}
-                        onChange={(e) => updateProp({ relation_database_id: e.target.value })}
+                        onChange={(e) =>
+                          updateProp({
+                            relation_database_id: e.target.value,
+                            synced_property_id: undefined,
+                          })
+                        }
                         className="w-full rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-1.5 text-sm"
                       >
                         <option value="">请选择目标数据库...</option>
@@ -284,7 +334,12 @@ export const PropertyEditorModal: React.FC<PropertyEditorModalProps> = ({
                       <label className="block text-xs font-medium text-slate-500 mb-1">1. 选择关联列</label>
                       <select
                         value={activeProp.rollup_relation_id || ''}
-                        onChange={(e) => updateProp({ rollup_relation_id: e.target.value })}
+                        onChange={(e) =>
+                          updateProp({
+                            rollup_relation_id: e.target.value,
+                            rollup_target_prop_id: '',
+                          })
+                        }
                         className="w-full rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-1.5 text-sm"
                       >
                         <option value="">请选择已有的 Relation 字段...</option>
@@ -427,30 +482,40 @@ export const PropertyEditorModal: React.FC<PropertyEditorModalProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center justify-end gap-2 px-5 py-3 border-t border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-900">
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-4 py-1.5 rounded-lg text-xs text-slate-600 hover:bg-slate-200/70 dark:text-zinc-300 dark:hover:bg-zinc-800"
-          >
-            取消
-          </button>
-          <button
-            type="button"
-            disabled={saving}
-            onClick={async () => {
-              setSaving(true);
-              try {
-                await onSaveSchema(schema);
-                onClose();
-              } finally {
-                setSaving(false);
-              }
-            }}
-            className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-medium"
-          >
-            {saving ? '保存中...' : '保存字段配置'}
-          </button>
+        <div className="flex items-center justify-between gap-2 px-5 py-3 border-t border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-900">
+          <div className="text-xs text-rose-500 truncate">{saveError || ''}</div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-1.5 rounded-lg text-xs text-slate-600 hover:bg-slate-200/70 dark:text-zinc-300 dark:hover:bg-zinc-800"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={async () => {
+                if (schema.some((p) => !p.name.trim())) {
+                  setSaveError('字段名称不能为空');
+                  return;
+                }
+                setSaveError(null);
+                setSaving(true);
+                try {
+                  await onSaveSchema(schema.map((p) => ({ ...p, name: p.name.trim() })));
+                  onClose();
+                } catch (err) {
+                  setSaveError(err instanceof Error ? err.message : '保存字段配置失败');
+                } finally {
+                  setSaving(false);
+                }
+              }}
+              className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-medium"
+            >
+              {saving ? '保存中...' : '保存字段配置'}
+            </button>
+          </div>
         </div>
       </div>
     </div>

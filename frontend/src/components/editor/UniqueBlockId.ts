@@ -50,7 +50,10 @@ export const UniqueBlockId = Extension.create({
     return [
       new Plugin({
         key: new PluginKey('uniqueBlockId'),
-        appendTransaction(_transactions, _oldState, newState) {
+        appendTransaction(transactions, _oldState, newState) {
+          if (!transactions.some((t) => t.docChanged)) {
+            return null;
+          }
           const seen = new Set<string>();
           let tr = newState.tr;
           let modified = false;

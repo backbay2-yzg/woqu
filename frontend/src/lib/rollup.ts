@@ -27,6 +27,7 @@ export function computeRollup(
   prop: PropertySchema,
   schema: PropertySchema[],
   relatedDatabases: Record<string, { schema: PropertySchema[]; rows: Page[] }>,
+  visiting?: Set<string>,
 ): RollupResult {
   const relProp = schema.find((p) => p.id === prop.rollup_relation_id);
   if (!relProp || !relProp.relation_database_id) {
@@ -50,21 +51,53 @@ export function computeRollup(
   }
 
   const targetProp = targetDB.schema.find((p) => p.id === prop.rollup_target_prop_id);
+  let cycleDetected = false;
   const values = linkedRows.map((lr) => {
     if (!targetProp) return lr.title;
     if (targetProp.type === 'title') return (lr.properties[targetProp.id] as string) || lr.title;
+    if (targetProp.type === 'created_time') return lr.created_at;
+    if (targetProp.type === 'updated_time') return lr.updated_at;
+    if (targetProp.type === 'rollup') {
+      const visit = visiting ?? new Set<string>();
+      const key = `rollup:${lr.id}:${targetProp.id}`;
+      if (visit.has(key)) {
+        cycleDetected = true;
+        return '#CYCLE!';
+      }
+      visit.add(key);
+      try {
+        const res = computeRollup(lr, targetProp, targetDB.schema, relatedDatabases, visit);
+        if (res.raw === '#CYCLE!') cycleDetected = true;
+        return res.raw;
+      } finally {
+        visit.delete(key);
+      }
+    }
     if (targetProp.type === 'formula') {
-      return evaluateFormula(targetProp.formula_expression || '', {
+      const res = evaluateFormula(targetProp.formula_expression || '', {
         row: lr,
         schema: targetDB.schema,
         allDatabases: relatedDatabases,
-      }).value;
+        visiting,
+        resolveRollup: (rp, v) => computeRollup(lr, rp, targetDB.schema, relatedDatabases, v).raw,
+      });
+      if (res.error === '#CYCLE!') cycleDetected = true;
+      return res.value;
     }
     return lr.properties[targetProp.id];
   });
 
+  if (cycleDetected) {
+    return { raw: '#CYCLE!', formatted: '#CYCLE!' };
+  }
+
   const nonEmpty = values.filter((v) => v !== null && v !== undefined && v !== '' && !(Array.isArray(v) && v.length === 0));
   const total = values.length;
+  const extractNums = () =>
+    nonEmpty
+      .filter((v) => typeof v === 'number' || typeof v === 'boolean' || (typeof v === 'string' && v.trim() !== ''))
+      .map((v) => Number(v))
+      .filter((n) => Number.isFinite(n));
 
   switch (agg) {
     case 'count_values':
@@ -86,36 +119,36 @@ export function computeRollup(
       return { raw: pct, formatted: `${pct}%` };
     }
     case 'sum': {
-      const sum = nonEmpty.reduce<number>((acc, v) => acc + (Number(v) || 0), 0);
+      const sum = extractNums().reduce((acc, n) => acc + n, 0);
       return { raw: sum, formatted: formatNum(sum) };
     }
     case 'avg': {
-      const nums = nonEmpty.map((v) => Number(v)).filter((n) => !Number.isNaN(n));
+      const nums = extractNums();
       if (nums.length === 0) return { raw: 0, formatted: '0' };
       const avg = nums.reduce((a, b) => a + b, 0) / nums.length;
       return { raw: avg, formatted: formatNum(avg) };
     }
     case 'median': {
-      const nums = nonEmpty.map((v) => Number(v)).filter((n) => !Number.isNaN(n)).sort((a, b) => a - b);
+      const nums = extractNums().sort((a, b) => a - b);
       if (nums.length === 0) return { raw: 0, formatted: '0' };
       const mid = Math.floor(nums.length / 2);
       const med = nums.length % 2 !== 0 ? nums[mid] : (nums[mid - 1] + nums[mid]) / 2;
       return { raw: med, formatted: formatNum(med) };
     }
     case 'min': {
-      const nums = nonEmpty.map((v) => Number(v)).filter((n) => !Number.isNaN(n));
+      const nums = extractNums();
       if (nums.length === 0) return { raw: null, formatted: '—' };
       const m = Math.min(...nums);
       return { raw: m, formatted: formatNum(m) };
     }
     case 'max': {
-      const nums = nonEmpty.map((v) => Number(v)).filter((n) => !Number.isNaN(n));
+      const nums = extractNums();
       if (nums.length === 0) return { raw: null, formatted: '—' };
       const m = Math.max(...nums);
       return { raw: m, formatted: formatNum(m) };
     }
     case 'range': {
-      const nums = nonEmpty.map((v) => Number(v)).filter((n) => !Number.isNaN(n));
+      const nums = extractNums();
       if (nums.length === 0) return { raw: 0, formatted: '0' };
       const r = Math.max(...nums) - Math.min(...nums);
       return { raw: r, formatted: formatNum(r) };

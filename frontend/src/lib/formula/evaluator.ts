@@ -13,7 +13,7 @@ export interface FormulaContext {
   row: Page;
   schema: PropertySchema[];
   allDatabases?: Record<string, { schema: PropertySchema[]; rows: Page[] }>;
-  resolveRollup?: (prop: PropertySchema) => unknown;
+  resolveRollup?: (prop: PropertySchema, visiting?: Set<string>) => unknown;
   visiting?: Set<string>;
 }
 
@@ -68,29 +68,23 @@ function formatISODate(d: Date): string {
 
 function formatDatePattern(d: Date, pattern: string): string {
   if (Number.isNaN(d.getTime())) return '';
-  const y = String(d.getFullYear());
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const mShort = String(d.getMonth() + 1);
-  const day = String(d.getDate()).padStart(2, '0');
-  const dayShort = String(d.getDate());
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mm = String(d.getMinutes()).padStart(2, '0');
-  const ss = String(d.getSeconds()).padStart(2, '0');
-
-  return pattern
-    .replace(/YYYY/g, y)
-    .replace(/MM/g, m)
-    .replace(/M/g, mShort)
-    .replace(/DD/g, day)
-    .replace(/D/g, dayShort)
-    .replace(/HH/g, hh)
-    .replace(/mm/g, mm)
-    .replace(/ss/g, ss);
+  const tokens: Record<string, string> = {
+    YYYY: String(d.getFullYear()),
+    MM: String(d.getMonth() + 1).padStart(2, '0'),
+    M: String(d.getMonth() + 1),
+    DD: String(d.getDate()).padStart(2, '0'),
+    D: String(d.getDate()),
+    HH: String(d.getHours()).padStart(2, '0'),
+    mm: String(d.getMinutes()).padStart(2, '0'),
+    ss: String(d.getSeconds()).padStart(2, '0'),
+  };
+  return pattern.replace(/YYYY|MM|M|DD|D|HH|mm|ss/g, (tok) => tokens[tok] ?? tok);
 }
 
 function isEmptyVal(v: unknown): boolean {
   if (v === null || v === undefined || v === '') return true;
   if (Array.isArray(v)) return v.length === 0;
+  if (v instanceof Date) return Number.isNaN(v.getTime());
   return false;
 }
 
@@ -100,10 +94,62 @@ export function formatFormulaValue(v: unknown): string {
   if (v instanceof Date) return formatISODate(v);
   if (Array.isArray(v)) return v.map(formatFormulaValue).join(', ');
   if (typeof v === 'number') {
-    if (!Number.isFinite(v)) return '#DIV/0!';
+    if (!Number.isFinite(v)) return '#ERR';
     return Number.isInteger(v) ? String(v) : String(Number(v.toFixed(6)));
   }
   return String(v);
+}
+
+function compareOrdered(l: unknown, r: unknown, op: '>' | '>=' | '<' | '<='): boolean {
+  if (l instanceof Date || r instanceof Date) {
+    const t1 = toDate(l).getTime();
+    const t2 = toDate(r).getTime();
+    if (Number.isNaN(t1) || Number.isNaN(t2)) return false;
+    switch (op) {
+      case '>':
+        return t1 > t2;
+      case '>=':
+        return t1 >= t2;
+      case '<':
+        return t1 < t2;
+      case '<=':
+        return t1 <= t2;
+    }
+  }
+  if (typeof l === 'string' && typeof r === 'string') {
+    switch (op) {
+      case '>':
+        return l > r;
+      case '>=':
+        return l >= r;
+      case '<':
+        return l < r;
+      case '<=':
+        return l <= r;
+    }
+  }
+  const n1 = toNum(l);
+  const n2 = toNum(r);
+  switch (op) {
+    case '>':
+      return n1 > n2;
+    case '>=':
+      return n1 >= n2;
+    case '<':
+      return n1 < n2;
+    case '<=':
+      return n1 <= n2;
+  }
+}
+
+function equalsVal(l: unknown, r: unknown): boolean {
+  if (l instanceof Date && r instanceof Date) {
+    const t1 = l.getTime();
+    const t2 = r.getTime();
+    if (Number.isNaN(t1) && Number.isNaN(t2)) return true;
+    return t1 === t2;
+  }
+  return l === r || toStr(l) === toStr(r);
 }
 
 function resolvePropValue(propKey: string, ctx: FormulaContext): unknown {
@@ -122,21 +168,34 @@ function resolvePropValue(propKey: string, ctx: FormulaContext): unknown {
   if (prop.type === 'updated_time') return ctx.row.updated_at;
 
   if (prop.type === 'rollup' && ctx.resolveRollup) {
-    return ctx.resolveRollup(prop);
+    const visiting = ctx.visiting ?? new Set<string>();
+    const visitKey = `rollup:${ctx.row.id}:${prop.id}`;
+    if (visiting.has(visitKey)) {
+      throw new FormulaError('#CYCLE!');
+    }
+    visiting.add(visitKey);
+    try {
+      const val = ctx.resolveRollup(prop, visiting);
+      if (val === '#CYCLE!') throw new FormulaError('#CYCLE!');
+      return val;
+    } finally {
+      visiting.delete(visitKey);
+    }
   }
 
   if (prop.type === 'formula') {
     const visiting = ctx.visiting ?? new Set<string>();
-    if (visiting.has(prop.id)) {
+    const visitKey = `formula:${ctx.row.id}:${prop.id}`;
+    if (visiting.has(visitKey) || visiting.has(prop.id)) {
       throw new FormulaError('#CYCLE!');
     }
-    visiting.add(prop.id);
+    visiting.add(visitKey);
     try {
       const res = evaluateFormula(prop.formula_expression || '', { ...ctx, visiting });
       if (res.error) throw new FormulaError(res.error);
       return res.value;
     } finally {
-      visiting.delete(prop.id);
+      visiting.delete(visitKey);
     }
   }
 
@@ -151,6 +210,8 @@ function evalNode(node: ASTNode, ctx: FormulaContext): FormulaValue {
     case 'Ident': {
       if (node.name === 'pi' || node.name === 'PI') return Math.PI;
       if (node.name === 'e' || node.name === 'E') return Math.E;
+      if (node.name === 'null') return null;
+      if (node.name === 'undefined') return undefined;
       return resolvePropValue(node.name, ctx);
     }
 
@@ -196,17 +257,17 @@ function evalNode(node: ASTNode, ctx: FormulaContext): FormulaValue {
           return toNum(l) % denom;
         }
         case '==':
-          return l === r || toStr(l) === toStr(r);
+          return equalsVal(l, r);
         case '!=':
-          return l !== r && toStr(l) !== toStr(r);
+          return !equalsVal(l, r);
         case '>':
-          return typeof l === 'string' && typeof r === 'string' ? l > r : toNum(l) > toNum(r);
+          return compareOrdered(l, r, '>');
         case '>=':
-          return typeof l === 'string' && typeof r === 'string' ? l >= r : toNum(l) >= toNum(r);
+          return compareOrdered(l, r, '>=');
         case '<':
-          return typeof l === 'string' && typeof r === 'string' ? l < r : toNum(l) < toNum(r);
+          return compareOrdered(l, r, '<');
         case '<=':
-          return typeof l === 'string' && typeof r === 'string' ? l <= r : toNum(l) <= toNum(r);
+          return compareOrdered(l, r, '<=');
       }
       return null;
     }
@@ -289,23 +350,39 @@ function evalCall(name: string, args: ASTNode[], ctx: FormulaContext): FormulaVa
       return toStr(vals[0]).toUpperCase();
     case 'trim':
       return toStr(vals[0]).trim();
-    case 'replace':
-      return toStr(vals[0]).replace(new RegExp(toStr(vals[1])), toStr(vals[2]));
+    case 'replace': {
+      let re: RegExp;
+      try {
+        re = new RegExp(toStr(vals[1]));
+      } catch {
+        throw new FormulaError('#ERR: 无效正则表达式');
+      }
+      return toStr(vals[0]).replace(re, toStr(vals[2]));
+    }
     case 'replaceAll':
       return toStr(vals[0]).split(toStr(vals[1])).join(toStr(vals[2]));
     case 'split':
       return toStr(vals[0]).split(toStr(vals[1]));
-    case 'test':
-      return new RegExp(toStr(vals[1])).test(toStr(vals[0]));
+    case 'test': {
+      let re: RegExp;
+      try {
+        re = new RegExp(toStr(vals[1]));
+      } catch {
+        throw new FormulaError('#ERR: 无效正则表达式');
+      }
+      return re.test(toStr(vals[0]));
+    }
     case 'format':
       return formatFormulaValue(vals[0]);
 
     // Number functions
     case 'round': {
       const n = toNum(vals[0]);
-      const digits = vals.length > 1 ? toNum(vals[1]) : 0;
+      const digits = Math.max(-20, Math.min(20, vals.length > 1 ? Math.trunc(toNum(vals[1])) : 0));
       const factor = Math.pow(10, digits);
-      return Math.round(n * factor) / factor;
+      const res = Math.round(n * factor) / factor;
+      if (!Number.isFinite(res)) throw new FormulaError('#ERR: 数值超出范围');
+      return res;
     }
     case 'floor':
       return Math.floor(toNum(vals[0]));
@@ -313,10 +390,16 @@ function evalCall(name: string, args: ASTNode[], ctx: FormulaContext): FormulaVa
       return Math.ceil(toNum(vals[0]));
     case 'abs':
       return Math.abs(toNum(vals[0]));
-    case 'sqrt':
-      return Math.sqrt(toNum(vals[0]));
-    case 'pow':
-      return Math.pow(toNum(vals[0]), toNum(vals[1]));
+    case 'sqrt': {
+      const n = toNum(vals[0]);
+      if (n < 0) throw new FormulaError('#ERR: 负数不能开平方');
+      return Math.sqrt(n);
+    }
+    case 'pow': {
+      const res = Math.pow(toNum(vals[0]), toNum(vals[1]));
+      if (!Number.isFinite(res)) throw new FormulaError('#ERR: 数值无效或溢出');
+      return res;
+    }
     case 'mod': {
       const d = toNum(vals[1]);
       if (d === 0) throw new FormulaError('#DIV/0!');
@@ -354,14 +437,22 @@ function evalCall(name: string, args: ASTNode[], ctx: FormulaContext): FormulaVa
       const d = toDate(vals[0]);
       return Number.isNaN(d.getTime()) ? 0 : d.getTime();
     }
-    case 'year':
-      return toDate(vals[0]).getFullYear();
-    case 'month':
-      return toDate(vals[0]).getMonth() + 1;
-    case 'date':
-      return toDate(vals[0]).getDate();
-    case 'day':
-      return toDate(vals[0]).getDay();
+    case 'year': {
+      const d = toDate(vals[0]);
+      return Number.isNaN(d.getTime()) ? null : d.getFullYear();
+    }
+    case 'month': {
+      const d = toDate(vals[0]);
+      return Number.isNaN(d.getTime()) ? null : d.getMonth() + 1;
+    }
+    case 'date': {
+      const d = toDate(vals[0]);
+      return Number.isNaN(d.getTime()) ? null : d.getDate();
+    }
+    case 'day': {
+      const d = toDate(vals[0]);
+      return Number.isNaN(d.getTime()) ? null : d.getDay();
+    }
     case 'formatDate': {
       const d = toDate(vals[0]);
       const pat = toStr(vals[1]) || 'YYYY-MM-DD';
@@ -375,15 +466,16 @@ function evalCall(name: string, args: ASTNode[], ctx: FormulaContext): FormulaVa
       const d1 = toDate(vals[0]);
       const d2 = toDate(vals[1]);
       if (Number.isNaN(d1.getTime()) || Number.isNaN(d2.getTime())) return 0;
-      const unit = toStr(vals[2]) || 'days';
+      const unit = normalizeDateUnit(toStr(vals[2]) || 'days');
       const diffMs = d1.getTime() - d2.getTime();
+      const dstFix = (d2.getTimezoneOffset() - d1.getTimezoneOffset()) * 60000;
       switch (unit) {
         case 'years':
           return d1.getFullYear() - d2.getFullYear();
         case 'months':
           return (d1.getFullYear() - d2.getFullYear()) * 12 + (d1.getMonth() - d2.getMonth());
         case 'weeks':
-          return Math.trunc(diffMs / (7 * 86400 * 1000));
+          return Math.trunc((diffMs + dstFix) / (7 * 86400 * 1000));
         case 'hours':
           return Math.trunc(diffMs / (3600 * 1000));
         case 'minutes':
@@ -391,16 +483,20 @@ function evalCall(name: string, args: ASTNode[], ctx: FormulaContext): FormulaVa
         case 'seconds':
           return Math.trunc(diffMs / 1000);
         default:
-          return Math.trunc(diffMs / 86400000);
+          return Math.trunc((diffMs + dstFix) / 86400000);
       }
     }
 
     // List functions
     case 'count':
+      if (vals.length === 0) return 0;
+      if (vals.length > 1) return vals.filter((v) => !isEmptyVal(v)).length;
       return Array.isArray(vals[0]) ? vals[0].length : isEmptyVal(vals[0]) ? 0 : 1;
     case 'unique': {
-      const arr = Array.isArray(vals[0]) ? vals[0] : [vals[0]];
-      return Array.from(new Set(arr));
+      if (vals.length === 0) return [];
+      if (vals.length > 1) return Array.from(new Set(vals));
+      if (Array.isArray(vals[0])) return Array.from(new Set(vals[0]));
+      return isEmptyVal(vals[0]) ? [] : [vals[0]];
     }
     case 'flat':
       return flattenValues(vals);
@@ -416,6 +512,17 @@ function evalCall(name: string, args: ASTNode[], ctx: FormulaContext): FormulaVa
   }
 }
 
+function normalizeDateUnit(unit: string): string {
+  const u = unit.trim().toLowerCase();
+  if (u === 'year' || u === 'years') return 'years';
+  if (u === 'month' || u === 'months') return 'months';
+  if (u === 'week' || u === 'weeks') return 'weeks';
+  if (u === 'hour' || u === 'hours') return 'hours';
+  if (u === 'minute' || u === 'minutes') return 'minutes';
+  if (u === 'second' || u === 'seconds') return 'seconds';
+  return 'days';
+}
+
 function flattenValues(vals: unknown[]): unknown[] {
   const out: unknown[] = [];
   for (const v of vals) {
@@ -428,7 +535,7 @@ function flattenValues(vals: unknown[]): unknown[] {
 function shiftDate(base: Date, amount: number, unit: string): Date {
   const d = new Date(base.getTime());
   if (Number.isNaN(d.getTime())) return d;
-  switch (unit) {
+  switch (normalizeDateUnit(unit)) {
     case 'years':
       d.setFullYear(d.getFullYear() + amount);
       break;
@@ -443,6 +550,9 @@ function shiftDate(base: Date, amount: number, unit: string): Date {
       break;
     case 'minutes':
       d.setMinutes(d.getMinutes() + amount);
+      break;
+    case 'seconds':
+      d.setSeconds(d.getSeconds() + amount);
       break;
     default:
       d.setDate(d.getDate() + amount);

@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { History, Plus, RotateCcw, X } from 'lucide-react';
 import { api } from '@/lib/api';
+import { formatLocalDateTime } from '@/lib/format';
+import { useI18n } from '@/lib/i18n';
 import type { PageVersion } from '@/types';
 import { BlockEditor } from '../editor/BlockEditor';
 
@@ -17,19 +19,47 @@ export const VersionHistoryModal: React.FC<VersionHistoryModalProps> = ({
   onClose,
   onRestored,
 }) => {
+  const { t } = useI18n();
   const [versions, setVersions] = useState<PageVersion[]>([]);
   const [selectedId, setSelectedId] = useState<string>('');
+  const [creating, setCreating] = useState(false);
   const [restoring, setRestoring] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  const load = async () => {
-    const list = await api.listVersions(pageId);
-    setVersions(list);
-    if (list.length > 0 && !selectedId) setSelectedId(list[0].id);
+  const load = async (selectLatest = false) => {
+    setError(null);
+    try {
+      const list = await api.listVersions(pageId);
+      setVersions(list);
+      setSelectedId((prev) => {
+        if (selectLatest || !prev || !list.some((v) => v.id === prev)) {
+          return list[0]?.id || '';
+        }
+        return prev;
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('versions.errLoad'));
+    }
   };
 
   useEffect(() => {
-    if (open && pageId) void load();
+    if (open && pageId) {
+      setSelectedId('');
+      void load(true);
+    }
   }, [open, pageId]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -49,37 +79,60 @@ export const VersionHistoryModal: React.FC<VersionHistoryModalProps> = ({
   const sourceLabel = (src: string) => {
     switch (src) {
       case 'pre_ai':
-        return 'AI修改前快照';
+        return t('versions.src.pre_ai');
       case 'manual':
-        return '手动快照';
+        return t('versions.src.manual');
       case 'pre_restore':
-        return '回滚前备份';
+        return t('versions.src.pre_restore');
       default:
-        return '自动保存';
+        return t('versions.src.auto');
     }
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4">
-      <div className="w-full max-w-4xl h-[82vh] rounded-2xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-2xl flex flex-col overflow-hidden">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={t('versions.title')}
+      onClick={onClose}
+      className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-4xl h-[82vh] rounded-2xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-2xl flex flex-col overflow-hidden"
+      >
         <div className="flex items-center justify-between px-5 py-3 border-b border-slate-200 dark:border-zinc-800">
           <div className="flex items-center gap-2 text-sm font-semibold">
             <History className="w-4 h-4 text-blue-600" />
-            <span>页面历史版本与快照</span>
+            <span>{t('versions.title')}</span>
           </div>
           <div className="flex items-center gap-2">
             <button
               type="button"
+              disabled={creating}
               onClick={async () => {
-                await api.createVersion(pageId, '手动保存快照');
-                await load();
+                setCreating(true);
+                setError(null);
+                try {
+                  await api.createVersion(pageId, t('versions.manualNote'));
+                  await load(true);
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : t('versions.errCreate'));
+                } finally {
+                  setCreating(false);
+                }
               }}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs hover:bg-slate-100 dark:hover:bg-zinc-800"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-50"
             >
               <Plus className="w-3.5 h-3.5" />
-              保存当前快照
+              {creating ? t('common.saving') : t('versions.saveSnapshot')}
             </button>
-            <button type="button" onClick={onClose} className="p-1 rounded hover:bg-slate-100 dark:hover:bg-zinc-800">
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label={t('common.close')}
+              className="p-1 rounded hover:bg-slate-100 dark:hover:bg-zinc-800"
+            >
               <X className="w-4 h-4" />
             </button>
           </div>
@@ -88,7 +141,7 @@ export const VersionHistoryModal: React.FC<VersionHistoryModalProps> = ({
         <div className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-12">
           <div className="md:col-span-4 border-r border-slate-200 dark:border-zinc-800 overflow-y-auto p-3 space-y-1.5">
             {versions.length === 0 ? (
-              <div className="text-xs text-slate-400 text-center py-8">暂无历史版本</div>
+              <div className="text-xs text-slate-400 text-center py-8">{t('versions.empty')}</div>
             ) : (
               versions.map((v) => (
                 <button
@@ -106,7 +159,7 @@ export const VersionHistoryModal: React.FC<VersionHistoryModalProps> = ({
                       {sourceLabel(v.source)}
                     </span>
                     <span className="text-[10px] text-slate-400">
-                      {v.created_at.slice(0, 19).replace('T', ' ')}
+                      {formatLocalDateTime(v.created_at, true)}
                     </span>
                   </div>
                   <div className="text-xs font-medium truncate">{v.title}</div>
@@ -117,6 +170,11 @@ export const VersionHistoryModal: React.FC<VersionHistoryModalProps> = ({
           </div>
 
           <div className="md:col-span-8 flex flex-col min-h-0">
+            {error && (
+              <div className="m-3 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-300 px-3 py-2 text-xs">
+                {error}
+              </div>
+            )}
             {selected ? (
               <>
                 <div className="flex items-center justify-between px-5 py-3 border-b border-slate-100 dark:border-zinc-800 bg-slate-50/50 dark:bg-zinc-900/50">
@@ -126,18 +184,21 @@ export const VersionHistoryModal: React.FC<VersionHistoryModalProps> = ({
                     disabled={restoring}
                     onClick={async () => {
                       setRestoring(true);
+                      setError(null);
                       try {
                         await api.restoreVersion(pageId, selected.id);
                         await onRestored();
                         onClose();
+                      } catch (err) {
+                        setError(err instanceof Error ? err.message : t('versions.errRestore'));
                       } finally {
                         setRestoring(false);
                       }
                     }}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-medium"
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
-                    {restoring ? '恢复中...' : '一键恢复到此版本'}
+                    {restoring ? t('versions.restoring') : t('versions.restoreBtn')}
                   </button>
                 </div>
                 <div className="flex-1 overflow-y-auto p-6">
@@ -151,7 +212,7 @@ export const VersionHistoryModal: React.FC<VersionHistoryModalProps> = ({
               </>
             ) : (
               <div className="flex-1 flex items-center justify-center text-xs text-slate-400">
-                选择左侧历史快照预览内容
+                {t('versions.selectHint')}
               </div>
             )}
           </div>

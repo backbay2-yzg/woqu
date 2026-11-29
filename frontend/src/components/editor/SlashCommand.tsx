@@ -1,4 +1,4 @@
-import React, { forwardRef, useEffect, useImperativeHandle, useState } from 'react';
+import React, { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { Extension, type Editor, type Range } from '@tiptap/core';
 import { PluginKey } from '@tiptap/pm/state';
 import { ReactRenderer } from '@tiptap/react';
@@ -346,19 +346,25 @@ interface SlashMenuHandle {
 
 const SlashMenuList = forwardRef<SlashMenuHandle, SlashMenuProps>(({ items, command, rect }, ref) => {
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const activeItemRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     setSelectedIndex(0);
   }, [items]);
 
+  useEffect(() => {
+    activeItemRef.current?.scrollIntoView({ block: 'nearest' });
+  }, [selectedIndex, items]);
+
   useImperativeHandle(ref, () => ({
     onKeyDown: ({ event }) => {
+      if (items.length === 0) return false;
       if (event.key === 'ArrowUp') {
-        setSelectedIndex((i) => (i + items.length - 1) % Math.max(items.length, 1));
+        setSelectedIndex((i) => (i + items.length - 1) % items.length);
         return true;
       }
       if (event.key === 'ArrowDown') {
-        setSelectedIndex((i) => (i + 1) % Math.max(items.length, 1));
+        setSelectedIndex((i) => (i + 1) % items.length);
         return true;
       }
       if (event.key === 'Enter') {
@@ -396,6 +402,7 @@ const SlashMenuList = forwardRef<SlashMenuHandle, SlashMenuProps>(({ items, comm
             {entries.map(({ item, idx }) => (
               <button
                 key={item.id}
+                ref={idx === selectedIndex ? activeItemRef : undefined}
                 type="button"
                 onMouseDown={(e) => {
                   e.preventDefault();

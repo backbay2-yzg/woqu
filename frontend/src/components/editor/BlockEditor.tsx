@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { EditorContent, useEditor, type Range } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
 import Placeholder from '@tiptap/extension-placeholder';
@@ -15,10 +16,32 @@ import TextStyle from '@tiptap/extension-text-style';
 import Color from '@tiptap/extension-color';
 import Underline from '@tiptap/extension-underline';
 import TextAlign from '@tiptap/extension-text-align';
-import { Sparkles, X } from 'lucide-react';
+import {
+  ArrowDownToLine,
+  ArrowLeftToLine,
+  ArrowRightToLine,
+  ArrowUpToLine,
+  Sparkles,
+  Table2,
+  Trash2,
+  X,
+} from 'lucide-react';
 
 import { api, streamSSE } from '@/lib/api';
+import { t as translate, useI18n } from '@/lib/i18n';
+import { isSafeImageSrc, markdownToInsertContent, markdownToTipTapNodes } from '@/lib/markdown';
+import { toast } from '@/stores/toastStore';
 import type { AIPromptTemplate, PageTreeItem, TipTapJSON } from '@/types';
+
+const SafeImage = Image.extend({
+  renderHTML({ HTMLAttributes }) {
+    const src = typeof HTMLAttributes.src === 'string' ? HTMLAttributes.src : '';
+    if (!src || !isSafeImageSrc(src)) {
+      return ['span', { class: 'inline-block text-xs text-slate-400 italic' }, '[已拦截不安全的图片链接]'];
+    }
+    return ['img', { ...this.options.HTMLAttributes, ...HTMLAttributes }];
+  },
+});
 import { UniqueBlockId } from './UniqueBlockId';
 import {
   BookmarkExtension,
@@ -56,6 +79,7 @@ interface AiPreviewState {
   title: string;
   originalText: string;
   generatedText: string;
+  thinkingText: string;
   streaming: boolean;
   error: string | null;
   range: { from: number; to: number };
@@ -74,6 +98,7 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
   onTriggerSummarize,
   renderInlineDatabase,
 }) => {
+  const { t } = useI18n();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -97,10 +122,31 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
   const renderInlineDBRef = useRef(renderInlineDatabase);
   renderInlineDBRef.current = renderInlineDatabase;
 
+  const editableRef = useRef(editable);
+  editableRef.current = editable;
+
   const [aiPreview, setAiPreview] = useState<AiPreviewState | null>(null);
+  const [aiElapsedSec, setAiElapsedSec] = useState(0);
   const [slashPromptOpen, setSlashPromptOpen] = useState<{ range: Range } | null>(null);
   const [slashPromptInput, setSlashPromptInput] = useState('');
+  const [inTable, setInTable] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    if (!aiPreview?.streaming) {
+      setAiElapsedSec(0);
+      return;
+    }
+    const startedAt = Date.now();
+    const timer = window.setInterval(() => {
+      setAiElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [aiPreview?.streaming]);
+
+  useEffect(() => {
+    return () => abortRef.current?.abort();
+  }, []);
 
   const helpersRef = useRef<SlashHelpers>({
     onTriggerSlashAI: () => {},
@@ -114,8 +160,12 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
     () => [
       StarterKit.configure({ codeBlock: false }),
       Placeholder.configure({
-        placeholder: ({ node }) =>
-          node.type.name === 'heading' ? '标题...' : '输入文字，按 / 唤起命令面板或 [[ 引用页面...',
+        placeholder: ({ node }) => {
+          if (!editableRef.current) return '';
+          return node.type.name === 'heading'
+            ? translate('editor.placeholderHeading')
+            : translate('editor.placeholderBody');
+        },
       }),
       TaskList,
       TaskItem.configure({ nested: true }),
@@ -123,7 +173,7 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
       TableRow,
       TableCell,
       TableHeader,
-      Image.configure({ HTMLAttributes: { class: 'rounded-lg max-w-full my-3 shadow-sm' } }),
+      SafeImage.configure({ HTMLAttributes: { class: 'rounded-lg max-w-full my-3 shadow-sm' } }),
       Link.configure({ openOnClick: false, HTMLAttributes: { class: 'text-blue-600 dark:text-blue-400 underline' } }),
       Highlight.configure({ multicolor: true }),
       TextStyle,
@@ -185,14 +235,32 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
   };
 
   useEffect(() => {
+    if (!editor || !editable) {
+      setInTable(false);
+      return;
+    }
+    const syncTableState = () => {
+      setInTable(editor.isActive('table'));
+    };
+    syncTableState();
+    editor.on('selectionUpdate', syncTableState);
+    editor.on('transaction', syncTableState);
+    return () => {
+      editor.off('selectionUpdate', syncTableState);
+      editor.off('transaction', syncTableState);
+    };
+  }, [editor, editable]);
+
+  useEffect(() => {
     if (!editor) return;
     helpersRef.current = {
       onTriggerSlashAI: (mode, range) => {
         if (mode === 'continue') {
           editor.chain().focus().deleteRange(range).run();
+          const safePos = Math.max(0, Math.min(range.from, editor.state.doc.content.size));
           const beforeText = editor.state.doc.textBetween(
-            Math.max(0, range.from - 1500),
-            range.from,
+            Math.max(0, safePos - 1500),
+            safePos,
             '\n',
           );
           void runAIStream(
@@ -201,7 +269,7 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
             '请根据上文语境，自然流畅地续写下一段内容，风格与前文保持一致。',
             '',
             beforeText,
-            { from: range.from, to: range.from },
+            { from: safePos, to: safePos },
           );
         } else {
           setSlashPromptOpen({ range });
@@ -226,6 +294,7 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
             icon: '🗃️',
             is_inline: true,
           });
+          if (editor.isDestroyed) return;
           editor
             .chain()
             .focus()
@@ -235,7 +304,7 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
             })
             .run();
         } catch (err) {
-          console.error('Failed to create inline database', err);
+          toast.error(err instanceof Error ? err.message : '创建内嵌多维数据库失败');
         }
       },
     };
@@ -257,6 +326,7 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
       title,
       originalText: selection,
       generatedText: '',
+      thinkingText: '',
       streaming: true,
       error: null,
       range,
@@ -264,6 +334,8 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
     });
 
     let acc = '';
+    let gotDone = false;
+    let gotErr = false;
     try {
       await streamSSE(
         '/api/v1/ai/stream',
@@ -277,12 +349,20 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
         {
           signal: ctrl.signal,
           onEvent: (evt, data) => {
-            if (evt === 'delta' && data && typeof data === 'object' && 'text' in data) {
+            if (evt === 'thinking' && data && typeof data === 'object' && 'text' in data) {
+              const t = String((data as { text: string }).text);
+              setAiPreview((prev) => (prev ? { ...prev, thinkingText: prev.thinkingText + t } : null));
+            } else if (evt === 'delta' && data && typeof data === 'object' && 'text' in data) {
               acc += String((data as { text: string }).text);
               setAiPreview((prev) => (prev ? { ...prev, generatedText: acc } : null));
             } else if (evt === 'done') {
-              setAiPreview((prev) => (prev ? { ...prev, streaming: false } : null));
+              gotDone = true;
+              if (!acc && data && typeof data === 'object' && 'text' in data) {
+                acc = String((data as { text: string }).text);
+              }
+              setAiPreview((prev) => (prev ? { ...prev, generatedText: acc, streaming: false } : null));
             } else if (evt === 'error' && data && typeof data === 'object' && 'error' in data) {
+              gotErr = true;
               setAiPreview((prev) =>
                 prev
                   ? { ...prev, streaming: false, error: String((data as { error: string }).error) }
@@ -292,9 +372,16 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
           },
         },
       );
-      setAiPreview((prev) => (prev ? { ...prev, streaming: false } : null));
+      if (ctrl.signal.aborted || abortRef.current !== ctrl) return;
+      if (!gotDone && !gotErr && !acc) {
+        setAiPreview((prev) =>
+          prev ? { ...prev, streaming: false, error: '模型未返回有效内容，请检查模型配置后重试' } : null,
+        );
+      } else {
+        setAiPreview((prev) => (prev ? { ...prev, streaming: false } : null));
+      }
     } catch (err) {
-      if ((err as Error).name === 'AbortError') return;
+      if ((err as Error).name === 'AbortError' || ctrl.signal.aborted || abortRef.current !== ctrl) return;
       setAiPreview((prev) =>
         prev
           ? {
@@ -310,14 +397,22 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
   const handleUploadPicked = async (e: React.ChangeEvent<HTMLInputElement>, isImage: boolean) => {
     const file = e.target.files?.[0];
     e.target.value = '';
-    if (!file || !editor) return;
+    if (!file || !editor || editor.isDestroyed) return;
     const range = pendingInsertRangeRef.current;
     pendingInsertRangeRef.current = null;
     try {
       const asset = await api.uploadAsset(file, pageId);
+      if (editor.isDestroyed) return;
       const chain = editor.chain().focus();
-      if (range) chain.deleteRange(range);
+      const docSize = editor.state.doc.content.size;
+      if (range && range.from >= 0 && range.to <= docSize) {
+        chain.deleteRange(range);
+      }
       if (isImage) {
+        if (!isSafeImageSrc(asset.url)) {
+          toast.error('图片链接格式不安全，已取消插入');
+          return;
+        }
         chain.setImage({ src: asset.url, alt: asset.filename }).run();
       } else {
         chain
@@ -333,7 +428,7 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
           .run();
       }
     } catch (err) {
-      alert(err instanceof Error ? err.message : '上传失败');
+      toast.error(err instanceof Error ? err.message : '上传失败');
     }
   };
 
@@ -352,13 +447,19 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
   };
 
   const handleSlashPromptSubmit = () => {
-    if (!editor || !slashPromptOpen || !slashPromptInput.trim()) return;
+    if (!editor || editor.isDestroyed || !slashPromptOpen || !slashPromptInput.trim()) return;
     const { range } = slashPromptOpen;
     const prompt = slashPromptInput.trim();
     setSlashPromptOpen(null);
-    editor.chain().focus().deleteRange(range).run();
-    const context = editor.state.doc.textBetween(Math.max(0, range.from - 1200), range.from, '\n');
-    void runAIStream('AI 创作助手', '', prompt, '', context, { from: range.from, to: range.from });
+    const docSize = editor.state.doc.content.size;
+    const safeRange = {
+      from: Math.max(0, Math.min(range.from, docSize)),
+      to: Math.max(0, Math.min(range.to, docSize)),
+    };
+    editor.chain().focus().deleteRange(safeRange).run();
+    const safePos = Math.max(0, Math.min(safeRange.from, editor.state.doc.content.size));
+    const context = editor.state.doc.textBetween(Math.max(0, safePos - 1200), safePos, '\n');
+    void runAIStream('AI 创作助手', '', prompt, '', context, { from: safePos, to: safePos });
   };
 
   if (!editor) return null;
@@ -383,7 +484,7 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
         editor={editor}
         pageId={pageId}
         containerRef={containerRef}
-        onAskAI={(blockText) => {
+        onAskAI={(blockText, range) => {
           const pos = editor.state.selection.to;
           void runAIStream(
             'AI 优化段落',
@@ -391,7 +492,7 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
             '请润色并优化这段文字的表达，使之更加清晰专业。',
             blockText,
             '',
-            { from: pos, to: pos },
+            range ?? { from: pos, to: pos },
           );
         }}
       />
@@ -404,82 +505,203 @@ export const BlockEditor: React.FC<BlockEditorProps> = ({
         />
       )}
 
-      {slashPromptOpen && (
-        <div className="my-3 rounded-xl border border-purple-200 dark:border-purple-800 bg-purple-50/60 dark:bg-purple-950/30 p-3 flex items-center gap-2">
-          <Sparkles className="w-4 h-4 text-purple-600 shrink-0" />
-          <input
-            autoFocus
-            type="text"
-            value={slashPromptInput}
-            onChange={(e) => setSlashPromptInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') handleSlashPromptSubmit();
-              if (e.key === 'Escape') setSlashPromptOpen(null);
-            }}
-            placeholder="告诉 AI 要写什么（例如：写一份产品季度复盘大纲）..."
-            className="flex-1 bg-transparent text-sm outline-none"
-          />
+      {editable && inTable && (
+        <div
+          role="toolbar"
+          aria-label={t('editor.table.label')}
+          className="no-print sticky top-2 z-20 mb-2 flex flex-wrap items-center gap-1 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white/95 dark:bg-zinc-900/95 backdrop-blur px-2.5 py-1.5 shadow-md text-[11px]"
+        >
+          <span className="inline-flex items-center gap-1 text-slate-400 font-medium pr-1.5 mr-0.5 border-r border-slate-200 dark:border-zinc-700">
+            <Table2 className="w-3.5 h-3.5 text-blue-500" />
+            {t('editor.table.label')}
+          </span>
           <button
             type="button"
-            onClick={handleSlashPromptSubmit}
-            className="px-3 py-1 rounded-lg bg-purple-600 text-white text-xs font-medium hover:bg-purple-700"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => editor.chain().focus().addRowBefore().run()}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-600 dark:text-zinc-300"
           >
-            生成
+            <ArrowUpToLine className="w-3 h-3" />
+            {t('editor.table.addRowBefore')}
           </button>
           <button
             type="button"
-            onClick={() => setSlashPromptOpen(null)}
-            className="p-1 text-slate-400 hover:text-slate-600"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => editor.chain().focus().addRowAfter().run()}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-600 dark:text-zinc-300"
           >
-            <X className="w-4 h-4" />
+            <ArrowDownToLine className="w-3 h-3" />
+            {t('editor.table.addRowAfter')}
+          </button>
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => editor.chain().focus().deleteRow().run()}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/40 text-slate-600 dark:text-zinc-300 hover:text-rose-600"
+          >
+            {t('editor.table.deleteRow')}
+          </button>
+          <div className="h-3.5 w-px bg-slate-200 dark:bg-zinc-700 mx-0.5" />
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => editor.chain().focus().addColumnBefore().run()}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-600 dark:text-zinc-300"
+          >
+            <ArrowLeftToLine className="w-3 h-3" />
+            {t('editor.table.addColBefore')}
+          </button>
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => editor.chain().focus().addColumnAfter().run()}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-600 dark:text-zinc-300"
+          >
+            <ArrowRightToLine className="w-3 h-3" />
+            {t('editor.table.addColAfter')}
+          </button>
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => editor.chain().focus().deleteColumn().run()}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/40 text-slate-600 dark:text-zinc-300 hover:text-rose-600"
+          >
+            {t('editor.table.deleteCol')}
+          </button>
+          <div className="h-3.5 w-px bg-slate-200 dark:bg-zinc-700 mx-0.5" />
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => editor.chain().focus().deleteTable().run()}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/40 text-rose-600 dark:text-rose-400 font-medium"
+          >
+            <Trash2 className="w-3 h-3" />
+            {t('editor.table.deleteTable')}
           </button>
         </div>
       )}
 
+      {slashPromptOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div className="no-print fixed bottom-5 left-1/2 -translate-x-1/2 z-50 w-[min(640px,calc(100vw-2rem))] rounded-xl border border-purple-200 dark:border-purple-800 bg-white dark:bg-zinc-900 shadow-2xl p-3 flex items-center gap-2">
+            <Sparkles className="w-4 h-4 text-purple-600 shrink-0" />
+            <input
+              autoFocus
+              type="text"
+              value={slashPromptInput}
+              onChange={(e) => setSlashPromptInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) handleSlashPromptSubmit();
+                if (e.key === 'Escape') setSlashPromptOpen(null);
+              }}
+              placeholder={t('editor.slashAiPlaceholder')}
+              className="flex-1 bg-transparent text-sm outline-none"
+            />
+            <button
+              type="button"
+              onClick={handleSlashPromptSubmit}
+              className="px-3 py-1 rounded-lg bg-purple-600 text-white text-xs font-medium hover:bg-purple-700"
+            >
+              {t('editor.generate')}
+            </button>
+            <button
+              type="button"
+              onClick={() => setSlashPromptOpen(null)}
+              className="p-1 text-slate-400 hover:text-slate-600"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>,
+          document.body,
+        )}
+
       <EditorContent editor={editor} />
 
-      {aiPreview && (
-        <AiDiffPanel
-          title={aiPreview.title}
-          originalText={aiPreview.originalText}
-          generatedText={aiPreview.generatedText}
-          streaming={aiPreview.streaming}
-          error={aiPreview.error}
-          onReplace={() => {
-            if (!aiPreview.generatedText) return;
-            editor
-              .chain()
-              .focus()
-              .insertContentAt(aiPreview.range, aiPreview.generatedText)
-              .run();
-            setAiPreview(null);
+      {editable && (
+        <div
+          aria-hidden="true"
+          onClick={() => {
+            if (editor.isDestroyed) return;
+            const last = editor.state.doc.lastChild;
+            if (!last || last.type.name !== 'paragraph' || last.content.size > 0) {
+              const endPos = editor.state.doc.content.size;
+              editor
+                .chain()
+                .focus()
+                .insertContentAt(endPos, { type: 'paragraph' })
+                .focus('end')
+                .run();
+            } else {
+              editor.chain().focus('end').run();
+            }
           }}
-          onInsertBelow={() => {
-            if (!aiPreview.generatedText) return;
-            const at = aiPreview.range.to;
-            editor
-              .chain()
-              .focus()
-              .insertContentAt(at, '\n' + aiPreview.generatedText)
-              .run();
-            setAiPreview(null);
-          }}
-          onRetry={() => {
-            void runAIStream(
-              aiPreview.title,
-              aiPreview.lastPrompt.sys,
-              aiPreview.lastPrompt.user,
-              aiPreview.originalText,
-              aiPreview.lastPrompt.context,
-              aiPreview.range,
-            );
-          }}
-          onDiscard={() => {
-            abortRef.current?.abort();
-            setAiPreview(null);
-          }}
+          className="no-print h-28 cursor-text"
         />
       )}
+
+      {aiPreview &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div className="no-print fixed bottom-5 left-1/2 -translate-x-1/2 z-50 w-[min(680px,calc(100vw-2rem))]">
+            <AiDiffPanel
+              title={aiPreview.title}
+              originalText={aiPreview.originalText}
+              generatedText={aiPreview.generatedText}
+              streaming={aiPreview.streaming}
+              thinkingText={aiPreview.thinkingText}
+              elapsedSec={aiElapsedSec}
+              error={aiPreview.error}
+              onReplace={() => {
+                if (!aiPreview.generatedText) return;
+                const docSize = editor.state.doc.content.size;
+                const from = Math.max(0, Math.min(aiPreview.range.from, docSize));
+                const to = Math.max(from, Math.min(aiPreview.range.to, docSize));
+                const isBlockBoundary = editor.state.doc.resolve(from).parent.type.name === 'doc';
+                const content = markdownToInsertContent(aiPreview.generatedText, !isBlockBoundary);
+                editor.chain().focus().insertContentAt({ from, to }, content).run();
+                setAiPreview(null);
+              }}
+              onInsertBelow={() => {
+                if (!aiPreview.generatedText) return;
+                const docSize = editor.state.doc.content.size;
+                const clampedTo = Math.max(0, Math.min(aiPreview.range.to, docSize));
+                const $pos = editor.state.doc.resolve(clampedTo);
+                const insertAt = $pos.depth >= 1 ? $pos.after(1) : docSize;
+                const nodes = markdownToTipTapNodes(aiPreview.generatedText);
+                editor.chain().focus().insertContentAt(insertAt, nodes).run();
+                setAiPreview(null);
+              }}
+              onStop={() => {
+                abortRef.current?.abort();
+                setAiPreview((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        streaming: false,
+                        error: prev.generatedText ? prev.error : '已停止生成',
+                      }
+                    : null,
+                );
+              }}
+              onRetry={() => {
+                void runAIStream(
+                  aiPreview.title,
+                  aiPreview.lastPrompt.sys,
+                  aiPreview.lastPrompt.user,
+                  aiPreview.originalText,
+                  aiPreview.lastPrompt.context,
+                  aiPreview.range,
+                );
+              }}
+              onDiscard={() => {
+                abortRef.current?.abort();
+                setAiPreview(null);
+              }}
+            />
+          </div>,
+          document.body,
+        )}
     </div>
   );
 };

@@ -9,6 +9,7 @@ import type {
   DatabaseFull,
   DatabaseMeta,
   DatabaseView,
+  FetchModelsResponse,
   GraphData,
   Page,
   PageTreeItem,
@@ -21,11 +22,35 @@ import type {
   TemplateItem,
 } from '@/types';
 
-class ApiError extends Error {
+export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  code?: string;
+  currentUpdatedAt?: string;
+  constructor(
+    message: string,
+    status: number,
+    extra?: { code?: string; currentUpdatedAt?: string },
+  ) {
     super(message);
     this.status = status;
+    this.code = extra?.code;
+    this.currentUpdatedAt = extra?.currentUpdatedAt;
+  }
+}
+
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(fn: (() => void) | null): void {
+  unauthorizedHandler = fn;
+}
+
+function notifyIfUnauthorized(url: string, status: number): void {
+  if (
+    status === 401 &&
+    !url.startsWith('/api/v1/auth/') &&
+    !url.startsWith('/api/v1/public/')
+  ) {
+    unauthorizedHandler?.();
   }
 }
 
@@ -35,24 +60,42 @@ async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
     ? {}
     : { 'Content-Type': 'application/json' };
 
-  const res = await fetch(url, {
-    credentials: 'include',
-    ...options,
-    headers: {
-      ...headers,
-      ...(options.headers as Record<string, string> | undefined),
-    },
-  });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      credentials: 'include',
+      ...options,
+      headers: {
+        ...headers,
+        ...(options.headers as Record<string, string> | undefined),
+      },
+    });
+  } catch (err) {
+    if (err instanceof TypeError) {
+      throw new ApiError('无法连接到后端服务，请确认 Woqu 服务正在运行后刷新重试 (Failed to fetch)', 0);
+    }
+    throw err;
+  }
 
   if (!res.ok) {
     let msg = `请求失败 (${res.status})`;
+    let code: string | undefined;
+    let currentUpdatedAt: string | undefined;
     try {
       const data = await res.json();
       if (data?.error) msg = data.error;
+      if (typeof data?.code === 'string') code = data.code;
+      if (typeof data?.current_updated_at === 'string') currentUpdatedAt = data.current_updated_at;
     } catch {
       // ignore non-json error
     }
-    throw new ApiError(msg, res.status);
+    if (res.status === 401) {
+      if (msg === 'unauthorized') {
+        msg = '登录状态已失效，请重新登录';
+      }
+      notifyIfUnauthorized(url, res.status);
+    }
+    throw new ApiError(msg, res.status, { code, currentUpdatedAt });
   }
   return res.json() as Promise<T>;
 }
@@ -64,13 +107,21 @@ export interface SSECallbacks {
 }
 
 export async function streamSSE(url: string, body: unknown, cb: SSECallbacks): Promise<void> {
-  const res = await fetch(url, {
-    method: 'POST',
-    credentials: 'include',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal: cb.signal,
-  });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: cb.signal,
+    });
+  } catch (err) {
+    if (err instanceof TypeError) {
+      throw new ApiError('无法连接到后端服务，请确认 Woqu 服务正在运行后刷新重试 (Failed to fetch)', 0);
+    }
+    throw err;
+  }
 
   if (!res.ok || !res.body) {
     let msg = `流式请求失败 (${res.status})`;
@@ -80,41 +131,67 @@ export async function streamSSE(url: string, body: unknown, cb: SSECallbacks): P
     } catch {
       // ignore
     }
+    if (res.status === 401) {
+      if (msg === 'unauthorized') {
+        msg = '登录状态已失效，请重新登录';
+      }
+      notifyIfUnauthorized(url, res.status);
+    }
     throw new ApiError(msg, res.status);
   }
+
+  const dispatchBlock = (rawBlock: string) => {
+    const trimmedBlock = rawBlock.trim();
+    if (!trimmedBlock) return;
+    let evtName = 'message';
+    const dataLines: string[] = [];
+    for (const line of trimmedBlock.split('\n')) {
+      if (line.startsWith('event:')) {
+        evtName = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trim());
+      }
+    }
+    if (dataLines.length > 0) {
+      const joined = dataLines.join('\n');
+      try {
+        cb.onEvent(evtName, JSON.parse(joined));
+      } catch {
+        cb.onEvent(evtName, joined);
+      }
+    }
+  };
 
   const reader = res.body.getReader();
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
 
+      let sepIdx: number;
+      while ((sepIdx = buffer.indexOf('\n\n')) !== -1) {
+        const rawBlock = buffer.slice(0, sepIdx);
+        buffer = buffer.slice(sepIdx + 2);
+        dispatchBlock(rawBlock);
+      }
+    }
+
+    buffer += decoder.decode().replace(/\r\n/g, '\n');
     let sepIdx: number;
     while ((sepIdx = buffer.indexOf('\n\n')) !== -1) {
       const rawBlock = buffer.slice(0, sepIdx);
       buffer = buffer.slice(sepIdx + 2);
-
-      let evtName = 'message';
-      const dataLines: string[] = [];
-      for (const line of rawBlock.split('\n')) {
-        if (line.startsWith('event:')) {
-          evtName = line.slice(6).trim();
-        } else if (line.startsWith('data:')) {
-          dataLines.push(line.slice(5).trim());
-        }
-      }
-      if (dataLines.length > 0) {
-        const joined = dataLines.join('\n');
-        try {
-          cb.onEvent(evtName, JSON.parse(joined));
-        } catch {
-          cb.onEvent(evtName, joined);
-        }
-      }
+      dispatchBlock(rawBlock);
     }
+    if (buffer.trim()) {
+      dispatchBlock(buffer);
+    }
+  } finally {
+    reader.releaseLock();
   }
 }
 
@@ -135,7 +212,6 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ current_password, new_password }),
     }),
-  getSettings: () => request<{ status: AuthStatus; settings: Record<string, string> }>('/api/v1/settings'),
   updateSettings: (data: {
     workspace_name?: string;
     workspace_icon?: string;
@@ -155,8 +231,21 @@ export const api = {
   createPage: (data: Partial<Page> & { parent_id?: string | null }) =>
     request<Page>('/api/v1/pages', { method: 'POST', body: JSON.stringify(data) }),
   getPage: (id: string) => request<Page>(`/api/v1/pages/${id}`),
-  updatePage: (id: string, data: Record<string, unknown>) =>
-    request<Page>(`/api/v1/pages/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
+  updatePage: (
+    id: string,
+    data: Record<string, unknown> & { expected_updated_at?: string },
+    opts?: { keepalive?: boolean; expected_updated_at?: string },
+  ) => {
+    const payload: Record<string, unknown> = { ...data };
+    if (opts?.expected_updated_at !== undefined) {
+      payload.expected_updated_at = opts.expected_updated_at;
+    }
+    return request<Page>(`/api/v1/pages/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+      keepalive: opts?.keepalive,
+    });
+  },
   movePage: (id: string, parent_id: string | null, position: number) =>
     request<{ ok: boolean }>(`/api/v1/pages/${id}/move`, {
       method: 'POST',
@@ -192,8 +281,6 @@ export const api = {
   }) => request<DatabaseFull>('/api/v1/databases', { method: 'POST', body: JSON.stringify(data) }),
   getDatabaseByPage: (pageId: string) => request<DatabaseFull>(`/api/v1/databases/by-page/${pageId}`),
   getDatabaseFull: (dbId: string) => request<DatabaseFull>(`/api/v1/databases/${dbId}`),
-  updateDatabaseMeta: (dbId: string, data: { title?: string; icon?: string; description?: string }) =>
-    request<DatabaseMeta>(`/api/v1/databases/${dbId}`, { method: 'PATCH', body: JSON.stringify(data) }),
   updateDatabaseSchema: (dbId: string, schema: PropertySchema[]) =>
     request<DatabaseMeta>(`/api/v1/databases/${dbId}/schema`, {
       method: 'PUT',
@@ -226,7 +313,14 @@ export const api = {
   // Search
   searchPages: (q: string, limit = 20) =>
     request<SearchResult[]>(`/api/v1/search?q=${encodeURIComponent(q)}&limit=${limit}`),
-  reindexSearch: () => request<{ ok: boolean; vectors_indexed: number }>('/api/v1/search/reindex', { method: 'POST' }),
+  reindexSearch: () =>
+    request<{
+      ok?: boolean;
+      vectors_indexed?: number;
+      fts_reindexed?: boolean;
+      embeddings_reindexed?: boolean;
+      message?: string;
+    }>('/api/v1/search/reindex', { method: 'POST' }),
 
   // AI
   listProviders: () => request<AIProvider[]>('/api/v1/ai/providers'),
@@ -245,6 +339,16 @@ export const api = {
     request<{ ok: boolean; reply: string; latency_ms: number }>(`/api/v1/ai/providers/${id}/test`, {
       method: 'POST',
       body: JSON.stringify({ model }),
+    }),
+  fetchProviderModels: (data: {
+    provider_id?: string;
+    provider_type: string;
+    base_url: string;
+    api_key?: string;
+  }) =>
+    request<FetchModelsResponse>('/api/v1/ai/providers/models', {
+      method: 'POST',
+      body: JSON.stringify(data),
     }),
   getRouting: () => request<AIRouting>('/api/v1/ai/routing'),
   saveRouting: (routing: AIRouting) =>
@@ -318,6 +422,10 @@ export const api = {
       { method: 'POST', body: fd },
     );
   },
+  cleanupOrphanAssets: () =>
+    request<{ deleted_count: number; freed_bytes: number }>('/api/v1/assets/cleanup?force=1', {
+      method: 'POST',
+    }),
   importMarkdown: (files: File[], parentId?: string | null) => {
     const fd = new FormData();
     for (const f of files) fd.append('files', f);
@@ -335,6 +443,40 @@ export const api = {
       '/api/v1/import/notion-zip',
       { method: 'POST', body: fd },
     );
+  },
+  downloadBackup: async (): Promise<{ blob: Blob; filename: string }> => {
+    const url = '/api/v1/backup/download';
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        credentials: 'include',
+      });
+    } catch (err) {
+      if (err instanceof TypeError) {
+        throw new ApiError('无法连接到后端服务，请确认 Woqu 服务正在运行后刷新重试 (Failed to fetch)', 0);
+      }
+      throw err;
+    }
+    if (!res.ok) {
+      let msg = `备份下载失败 (${res.status})`;
+      try {
+        const data = await res.json();
+        if (data?.error) msg = data.error;
+      } catch {
+        // ignore non-json error
+      }
+      if (res.status === 401) {
+        if (msg === 'unauthorized') msg = '登录状态已失效，请重新登录';
+        notifyIfUnauthorized(url, res.status);
+      }
+      throw new ApiError(msg, res.status);
+    }
+    const cd = res.headers.get('Content-Disposition') || '';
+    const match = /filename\*?=(?:UTF-8'')?["']?([^"';\n]+)["']?/i.exec(cd);
+    const filename = match ? decodeURIComponent(match[1]) : `woqu-backup-${new Date().toISOString().slice(0, 10)}.zip`;
+    const blob = await res.blob();
+    return { blob, filename };
   },
   restoreBackup: (file: File) => {
     const fd = new FormData();

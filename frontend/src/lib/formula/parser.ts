@@ -11,9 +11,22 @@ export type ASTNode =
 class Parser {
   private tokens: Token[];
   private pos = 0;
+  private depth = 0;
+  private static readonly MAX_DEPTH = 100;
 
   constructor(tokens: Token[]) {
     this.tokens = tokens;
+  }
+
+  private enter(): void {
+    this.depth++;
+    if (this.depth > Parser.MAX_DEPTH) {
+      throw new Error('公式嵌套层级过深');
+    }
+  }
+
+  private exit(): void {
+    this.depth--;
   }
 
   private peek(): Token {
@@ -44,16 +57,21 @@ class Parser {
   }
 
   private parseTernary(): ASTNode {
-    const cond = this.parseOr();
-    if (this.matchOp('?')) {
-      const thenBranch = this.parseTernary();
-      if (!this.matchOp(':')) {
-        throw new Error('三元表达式缺少 ":"');
+    this.enter();
+    try {
+      const cond = this.parseOr();
+      if (this.matchOp('?')) {
+        const thenBranch = this.parseTernary();
+        if (!this.matchOp(':')) {
+          throw new Error('三元表达式缺少 ":"');
+        }
+        const elseBranch = this.parseTernary();
+        return { kind: 'Ternary', cond, thenBranch, elseBranch };
       }
-      const elseBranch = this.parseTernary();
-      return { kind: 'Ternary', cond, thenBranch, elseBranch };
+      return cond;
+    } finally {
+      this.exit();
     }
-    return cond;
   }
 
   private parseOr(): ASTNode {
@@ -115,11 +133,16 @@ class Parser {
   }
 
   private parseUnary(): ASTNode {
-    const op = this.matchOp('!', '-', '+');
-    if (op) {
-      return { kind: 'Unary', op, arg: this.parseUnary() };
+    this.enter();
+    try {
+      const op = this.matchOp('!', '-', '+');
+      if (op) {
+        return { kind: 'Unary', op, arg: this.parseUnary() };
+      }
+      return this.parsePrimary();
+    } finally {
+      this.exit();
     }
-    return this.parsePrimary();
   }
 
   private parsePrimary(): ASTNode {

@@ -17,19 +17,55 @@ interface GraphViewProps {
 }
 
 export const GraphView: React.FC<GraphViewProps> = ({ onNavigatePage, onClose }) => {
-  const theme = useAppStore((s) => s.theme);
+  const theme = useAppStore((s) => s.resolvedTheme);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [graph, setGraph] = useState<GraphData>({ nodes: [], edges: [] });
   const [filterText, setFilterText] = useState('');
-  const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const simNodesRef = useRef<SimNode[]>([]);
+  const hoveredIdRef = useRef<string | null>(null);
   const transformRef = useRef({ x: 0, y: 0, k: 1 });
-  const dragNodeRef = useRef<SimNode | null>(null);
+  const dragStateRef = useRef<{ node: SimNode; startX: number; startY: number; moved: boolean } | null>(null);
   const panningRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
+  const wakeSimRef = useRef<((reheat?: boolean) => void) | null>(null);
 
   useEffect(() => {
-    api.getGraph().then(setGraph).catch(() => {});
+    let cancelled = false;
+    setLoadError(null);
+    api
+      .getGraph()
+      .then((data) => {
+        if (!cancelled) setGraph(data);
+      })
+      .catch((err) => {
+        if (!cancelled) setLoadError(err instanceof Error ? err.message : '加载知识图谱失败');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    const handleWindowMouseUp = () => {
+      dragStateRef.current = null;
+      panningRef.current = null;
+    };
+    window.addEventListener('mouseup', handleWindowMouseUp);
+    return () => window.removeEventListener('mouseup', handleWindowMouseUp);
+  }, []);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const handleWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.08 : 0.92;
+      transformRef.current.k = Math.min(3, Math.max(0.35, transformRef.current.k * factor));
+      wakeSimRef.current?.(false);
+    };
+    canvas.addEventListener('wheel', handleWheel, { passive: false });
+    return () => canvas.removeEventListener('wheel', handleWheel);
   }, []);
 
   useEffect(() => {
@@ -59,74 +95,112 @@ export const GraphView: React.FC<GraphViewProps> = ({ onNavigatePage, onClose })
     simNodesRef.current = simNodes;
 
     let animId = 0;
-    const step = () => {
-      const nodes = simNodesRef.current;
-      const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+    let running = false;
+    let physicsActive = true;
+    let ticks = 0;
 
-      // Force simulation
-      for (let i = 0; i < nodes.length; i++) {
-        const a = nodes[i];
-        // Center pull
-        a.vx += -a.x * 0.002;
-        a.vy += -a.y * 0.002;
-        for (let j = i + 1; j < nodes.length; j++) {
-          const b = nodes[j];
-          const dx = b.x - a.x || 0.1;
-          const dy = b.y - a.y || 0.1;
-          const dist2 = Math.max(dx * dx + dy * dy, 250);
-          const rep = 1400 / dist2;
-          const dist = Math.sqrt(dist2);
-          const fx = (dx / dist) * rep;
-          const fy = (dy / dist) * rep;
-          a.vx -= fx;
-          a.vy -= fy;
-          b.vx += fx;
-          b.vy += fy;
+    const step = () => {
+      animId = 0;
+      const nodes = simNodesRef.current;
+
+      if (physicsActive && nodes.length > 0) {
+        const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+
+        // Force simulation
+        for (let i = 0; i < nodes.length; i++) {
+          const a = nodes[i];
+          // Center pull
+          a.vx += -a.x * 0.002;
+          a.vy += -a.y * 0.002;
+          for (let j = i + 1; j < nodes.length; j++) {
+            const b = nodes[j];
+            const dx = b.x - a.x || 0.1;
+            const dy = b.y - a.y || 0.1;
+            const dist2 = Math.max(dx * dx + dy * dy, 250);
+            const rep = 1400 / dist2;
+            const dist = Math.sqrt(dist2);
+            const fx = (dx / dist) * rep;
+            const fy = (dy / dist) * rep;
+            a.vx -= fx;
+            a.vy -= fy;
+            b.vx += fx;
+            b.vy += fy;
+          }
+        }
+
+        for (const e of filteredEdges) {
+          const src = nodeMap.get(e.source);
+          const dst = nodeMap.get(e.target);
+          if (!src || !dst) continue;
+          const dx = dst.x - src.x;
+          const dy = dst.y - src.y;
+          const dist = Math.sqrt(dx * dx + dy * dy) || 1;
+          const targetDist = 110;
+          const force = (dist - targetDist) * 0.015;
+          const fx = (dx / dist) * force;
+          const fy = (dy / dist) * force;
+          src.vx += fx;
+          src.vy += fy;
+          dst.vx -= fx;
+          dst.vy -= fy;
+        }
+
+        let maxSpeed = 0;
+        for (const n of nodes) {
+          if (dragStateRef.current?.node.id === n.id) continue;
+          n.vx *= 0.85;
+          n.vy *= 0.85;
+          n.x += n.vx;
+          n.y += n.vy;
+          const spd = Math.hypot(n.vx, n.vy);
+          if (spd > maxSpeed) maxSpeed = spd;
+        }
+        ticks += 1;
+
+        if (!dragStateRef.current && ticks > 40 && maxSpeed < 0.06) {
+          physicsActive = false;
         }
       }
 
-      for (const e of filteredEdges) {
-        const src = nodeMap.get(e.source);
-        const dst = nodeMap.get(e.target);
-        if (!src || !dst) continue;
-        const dx = dst.x - src.x;
-        const dy = dst.y - src.y;
-        const dist = Math.sqrt(dx * dx + dy * dy) || 1;
-        const targetDist = 110;
-        const force = (dist - targetDist) * 0.015;
-        const fx = (dx / dist) * force;
-        const fy = (dy / dist) * force;
-        src.vx += fx;
-        src.vy += fy;
-        dst.vx -= fx;
-        dst.vy -= fy;
-      }
-
-      for (const n of nodes) {
-        if (dragNodeRef.current?.id === n.id) continue;
-        n.vx *= 0.85;
-        n.vy *= 0.85;
-        n.x += n.vx;
-        n.y += n.vy;
-      }
-
       draw(nodes, filteredEdges);
-      animId = requestAnimationFrame(step);
+
+      if (physicsActive || dragStateRef.current || panningRef.current) {
+        animId = requestAnimationFrame(step);
+      } else {
+        running = false;
+      }
     };
+
+    const wake = (reheat = false) => {
+      if (reheat) {
+        physicsActive = true;
+        ticks = 0;
+      }
+      if (!running) {
+        running = true;
+        animId = requestAnimationFrame(step);
+      }
+    };
+
+    wakeSimRef.current = wake;
+    const onResize = () => wake(false);
+    window.addEventListener('resize', onResize);
 
     const draw = (nodes: SimNode[], edges: typeof filteredEdges) => {
       const canvas = canvasRef.current;
       if (!canvas) return;
       const dpr = window.devicePixelRatio || 1;
       const rect = canvas.getBoundingClientRect();
-      if (canvas.width !== rect.width * dpr || canvas.height !== rect.height * dpr) {
-        canvas.width = rect.width * dpr;
-        canvas.height = rect.height * dpr;
+      if (rect.width === 0 || rect.height === 0) return;
+      if (canvas.width !== Math.round(rect.width * dpr) || canvas.height !== Math.round(rect.height * dpr)) {
+        canvas.width = Math.round(rect.width * dpr);
+        canvas.height = Math.round(rect.height * dpr);
       }
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
 
       const isDark = theme === 'dark';
+      const hoveredId = hoveredIdRef.current;
       ctx.save();
       ctx.scale(dpr, dpr);
       ctx.clearRect(0, 0, rect.width, rect.height);
@@ -188,9 +262,13 @@ export const GraphView: React.FC<GraphViewProps> = ({ onNavigatePage, onClose })
       ctx.restore();
     };
 
-    animId = requestAnimationFrame(step);
-    return () => cancelAnimationFrame(animId);
-  }, [graph, filterText, hoveredId, theme]);
+    wake(true);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      wakeSimRef.current = null;
+      if (animId) cancelAnimationFrame(animId);
+    };
+  }, [graph, filterText, theme]);
 
   const screenToWorld = (clientX: number, clientY: number) => {
     const canvas = canvasRef.current;
@@ -244,6 +322,11 @@ export const GraphView: React.FC<GraphViewProps> = ({ onNavigatePage, onClose })
       </div>
 
       <div className="flex-1 relative overflow-hidden">
+        {loadError && (
+          <div className="absolute top-3 left-1/2 -translate-x-1/2 z-10 rounded-xl bg-rose-50 dark:bg-rose-950/80 border border-rose-200 dark:border-rose-800 px-3.5 py-2 text-xs text-rose-700 dark:text-rose-200">
+            {loadError}
+          </div>
+        )}
         <canvas
           ref={canvasRef}
           className="w-full h-full cursor-grab active:cursor-grabbing"
@@ -251,7 +334,8 @@ export const GraphView: React.FC<GraphViewProps> = ({ onNavigatePage, onClose })
             const { wx, wy } = screenToWorld(e.clientX, e.clientY);
             const hit = hitTest(wx, wy);
             if (hit) {
-              dragNodeRef.current = hit;
+              dragStateRef.current = { node: hit, startX: e.clientX, startY: e.clientY, moved: false };
+              wakeSimRef.current?.(true);
             } else {
               panningRef.current = {
                 startX: e.clientX,
@@ -259,38 +343,51 @@ export const GraphView: React.FC<GraphViewProps> = ({ onNavigatePage, onClose })
                 origX: transformRef.current.x,
                 origY: transformRef.current.y,
               };
+              wakeSimRef.current?.(false);
             }
           }}
           onMouseMove={(e) => {
             const { wx, wy } = screenToWorld(e.clientX, e.clientY);
-            if (dragNodeRef.current) {
-              dragNodeRef.current.x = wx;
-              dragNodeRef.current.y = wy;
-              dragNodeRef.current.vx = 0;
-              dragNodeRef.current.vy = 0;
+            if (dragStateRef.current) {
+              const dist = Math.hypot(e.clientX - dragStateRef.current.startX, e.clientY - dragStateRef.current.startY);
+              if (dist > 4) {
+                dragStateRef.current.moved = true;
+              }
+              dragStateRef.current.node.x = wx;
+              dragStateRef.current.node.y = wy;
+              dragStateRef.current.node.vx = 0;
+              dragStateRef.current.node.vy = 0;
+              wakeSimRef.current?.(true);
             } else if (panningRef.current) {
               transformRef.current.x = panningRef.current.origX + (e.clientX - panningRef.current.startX);
               transformRef.current.y = panningRef.current.origY + (e.clientY - panningRef.current.startY);
+              wakeSimRef.current?.(false);
             } else {
               const hit = hitTest(wx, wy);
-              setHoveredId(hit?.id || null);
+              const nextHover = hit?.id || null;
+              if (nextHover !== hoveredIdRef.current) {
+                hoveredIdRef.current = nextHover;
+                wakeSimRef.current?.(false);
+              }
             }
           }}
-          onMouseUp={(e) => {
-            if (dragNodeRef.current && Math.abs(e.movementX) < 2 && Math.abs(e.movementY) < 2) {
-              onNavigatePage(dragNodeRef.current.id);
+          onMouseUp={() => {
+            if (dragStateRef.current && !dragStateRef.current.moved) {
+              onNavigatePage(dragStateRef.current.node.id);
             }
-            dragNodeRef.current = null;
+            dragStateRef.current = null;
             panningRef.current = null;
+          }}
+          onMouseLeave={() => {
+            if (hoveredIdRef.current !== null) {
+              hoveredIdRef.current = null;
+              wakeSimRef.current?.(false);
+            }
           }}
           onDoubleClick={(e) => {
             const { wx, wy } = screenToWorld(e.clientX, e.clientY);
             const hit = hitTest(wx, wy);
             if (hit) onNavigatePage(hit.id);
-          }}
-          onWheel={(e) => {
-            const factor = e.deltaY < 0 ? 1.08 : 0.92;
-            transformRef.current.k = Math.min(3, Math.max(0.35, transformRef.current.k * factor));
           }}
         />
         <div className="absolute bottom-4 left-4 text-[11px] text-slate-400 bg-white/80 dark:bg-zinc-900/80 backdrop-blur px-3 py-1.5 rounded-lg border border-slate-200 dark:border-zinc-800">

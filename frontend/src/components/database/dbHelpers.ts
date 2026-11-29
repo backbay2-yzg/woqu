@@ -38,17 +38,17 @@ export function resolveCellValue(
   if (prop.type === 'created_time') return row.created_at;
   if (prop.type === 'updated_time') return row.updated_at;
 
-  const relMap = buildRelatedDBMap(relatedDatabases);
-
   if (prop.type === 'rollup') {
+    const relMap = buildRelatedDBMap(relatedDatabases);
     return computeRollup(row, prop, schema, relMap).raw;
   }
   if (prop.type === 'formula') {
+    const relMap = buildRelatedDBMap(relatedDatabases);
     return evaluateFormula(prop.formula_expression || '', {
       row,
       schema,
       allDatabases: relMap,
-      resolveRollup: (rp) => computeRollup(row, rp, schema, relMap).raw,
+      resolveRollup: (rp, visiting) => computeRollup(row, rp, schema, relMap, visiting).raw,
     }).value;
   }
   return row.properties[prop.id];
@@ -60,9 +60,6 @@ export function formatCellString(
   schema: PropertySchema[],
   relatedDatabases: Record<string, DatabaseFull>,
 ): string {
-  const val = resolveCellValue(row, prop, schema, relatedDatabases);
-  if (val === null || val === undefined || val === '') return '';
-  if (prop.type === 'checkbox') return val ? 'true' : 'false';
   if (prop.type === 'rollup') {
     return computeRollup(row, prop, schema, buildRelatedDBMap(relatedDatabases)).formatted;
   }
@@ -72,11 +69,39 @@ export function formatCellString(
       row,
       schema,
       allDatabases: relMap,
-      resolveRollup: (rp) => computeRollup(row, rp, schema, relMap).raw,
+      resolveRollup: (rp, visiting) => computeRollup(row, rp, schema, relMap, visiting).raw,
     }).formatted;
   }
+  const val = resolveCellValue(row, prop, schema, relatedDatabases);
+  if (val === null || val === undefined || val === '') return '';
+  if (prop.type === 'checkbox') return val ? 'true' : 'false';
   if (Array.isArray(val)) return val.join(', ');
   return String(val);
+}
+
+function isEmptyRaw(v: unknown): boolean {
+  return v === null || v === undefined || v === '' || (Array.isArray(v) && v.length === 0);
+}
+
+function parseSortableDate(v: unknown): number | null {
+  if (v instanceof Date) {
+    const t = v.getTime();
+    return Number.isNaN(t) ? null : t;
+  }
+  if (typeof v !== 'string') return null;
+  const s = v.trim();
+  if (!s) return null;
+  const isoDateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  const t = isoDateOnly
+    ? new Date(Number(isoDateOnly[1]), Number(isoDateOnly[2]) - 1, Number(isoDateOnly[3])).getTime()
+    : new Date(s).getTime();
+  return Number.isNaN(t) ? null : t;
+}
+
+function toFiniteNumber(v: unknown): number | null {
+  if (isEmptyRaw(v) || typeof v === 'boolean' || Array.isArray(v)) return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
 }
 
 export function applyFiltersAndSorts(
@@ -104,23 +129,20 @@ export function applyFiltersAndSorts(
       const rawVal = resolveCellValue(row, prop, schema, relatedDatabases);
       const strVal = formatCellString(row, prop, schema, relatedDatabases).toLowerCase();
       const target = (f.value || '').toLowerCase();
+      const isDateProp = prop.type === 'date' || prop.type === 'created_time' || prop.type === 'updated_time';
 
       switch (f.operator) {
         case 'is_empty':
-          if (rawVal !== null && rawVal !== undefined && rawVal !== '' && !(Array.isArray(rawVal) && rawVal.length === 0)) {
-            return false;
-          }
+          if (!isEmptyRaw(rawVal)) return false;
           break;
         case 'is_not_empty':
-          if (rawVal === null || rawVal === undefined || rawVal === '' || (Array.isArray(rawVal) && rawVal.length === 0)) {
-            return false;
-          }
+          if (isEmptyRaw(rawVal)) return false;
           break;
         case 'is_checked':
-          if (!rawVal) return false;
+          if (!(rawVal === true || rawVal === 'true')) return false;
           break;
         case 'is_not_checked':
-          if (rawVal) return false;
+          if (rawVal === true || rawVal === 'true') return false;
           break;
         case 'equals':
           if (strVal !== target) return false;
@@ -135,17 +157,29 @@ export function applyFiltersAndSorts(
           if (strVal.includes(target)) return false;
           break;
         case 'gt':
-          if (!(Number(rawVal) > Number(f.value))) return false;
-          break;
         case 'lt':
-          if (!(Number(rawVal) < Number(f.value))) return false;
-          break;
         case 'gte':
-          if (!(Number(rawVal) >= Number(f.value))) return false;
+        case 'lte': {
+          if (!(f.value || '').trim()) break;
+          if (isDateProp) {
+            const leftTime = parseSortableDate(rawVal);
+            const rightTime = parseSortableDate(f.value);
+            if (leftTime === null || rightTime === null) return false;
+            if (f.operator === 'gt' && !(leftTime > rightTime)) return false;
+            if (f.operator === 'lt' && !(leftTime < rightTime)) return false;
+            if (f.operator === 'gte' && !(leftTime >= rightTime)) return false;
+            if (f.operator === 'lte' && !(leftTime <= rightTime)) return false;
+            break;
+          }
+          const leftNum = toFiniteNumber(rawVal);
+          const rightNum = toFiniteNumber(f.value);
+          if (leftNum === null || rightNum === null) return false;
+          if (f.operator === 'gt' && !(leftNum > rightNum)) return false;
+          if (f.operator === 'lt' && !(leftNum < rightNum)) return false;
+          if (f.operator === 'gte' && !(leftNum >= rightNum)) return false;
+          if (f.operator === 'lte' && !(leftNum <= rightNum)) return false;
           break;
-        case 'lte':
-          if (!(Number(rawVal) <= Number(f.value))) return false;
-          break;
+        }
       }
     }
     return true;
@@ -159,11 +193,24 @@ export function applyFiltersAndSorts(
         const va = resolveCellValue(a, prop, schema, relatedDatabases);
         const vb = resolveCellValue(b, prop, schema, relatedDatabases);
 
+        const emptyA = isEmptyRaw(va);
+        const emptyB = isEmptyRaw(vb);
+        if (emptyA && emptyB) continue;
+        if (emptyA) return 1;
+        if (emptyB) return -1;
+
         let cmp = 0;
-        if (typeof va === 'number' && typeof vb === 'number') {
-          cmp = va - vb;
+        const na = toFiniteNumber(va);
+        const nb = toFiniteNumber(vb);
+        if (na !== null && nb !== null) {
+          cmp = na - nb;
+        } else if (typeof va === 'boolean' && typeof vb === 'boolean') {
+          cmp = Number(va) - Number(vb);
         } else {
-          cmp = String(va ?? '').localeCompare(String(vb ?? ''), 'zh-CN');
+          cmp = formatCellString(a, prop, schema, relatedDatabases).localeCompare(
+            formatCellString(b, prop, schema, relatedDatabases),
+            'zh-CN',
+          );
         }
         if (cmp !== 0) {
           return s.direction === 'desc' ? -cmp : cmp;

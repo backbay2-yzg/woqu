@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Link2, X } from 'lucide-react';
 import { api } from '@/lib/api';
+import { useI18n } from '@/lib/i18n';
 import type { BacklinkItem } from '@/types';
 
 interface BacklinksPanelProps {
@@ -14,16 +15,27 @@ export const BacklinksPanel: React.FC<BacklinksPanelProps> = ({
   onClose,
   onNavigatePage,
 }) => {
+  const { t } = useI18n();
   const [items, setItems] = useState<BacklinkItem[]>([]);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
+    let cancelled = false;
     setLoading(true);
     api
       .getBacklinks(pageId)
-      .then(setItems)
-      .catch(() => setItems([]))
-      .finally(() => setLoading(false));
+      .then((list) => {
+        if (!cancelled) setItems(list);
+      })
+      .catch(() => {
+        if (!cancelled) setItems([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [pageId]);
 
   return (
@@ -31,11 +43,12 @@ export const BacklinksPanel: React.FC<BacklinksPanelProps> = ({
       <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-slate-200 dark:border-zinc-800">
         <div className="flex items-center gap-2 text-xs font-semibold">
           <Link2 className="w-4 h-4 text-emerald-600" />
-          <span>反向链接 ({items.length})</span>
+          <span>{t('backlinks.title', { count: items.length })}</span>
         </div>
         <button
           type="button"
           onClick={onClose}
+          aria-label={t('common.close')}
           className="p-1 rounded-lg hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-400"
         >
           <X className="w-4 h-4" />
@@ -44,10 +57,12 @@ export const BacklinksPanel: React.FC<BacklinksPanelProps> = ({
 
       <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
         {loading ? (
-          <div className="text-xs text-slate-400 text-center py-8">加载中...</div>
+          <div className="text-xs text-slate-400 text-center py-8">{t('common.loading')}</div>
         ) : items.length === 0 ? (
           <div className="text-xs text-slate-400 text-center py-8 leading-relaxed">
-            暂无其他页面通过 <code>[[</code> 链接到当前页面
+            {t('backlinks.emptyPrefix')}
+            <code>[[</code>
+            {t('backlinks.emptySuffix')}
           </div>
         ) : (
           items.map((item) => (

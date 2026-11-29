@@ -201,6 +201,18 @@ export interface AIProvider {
   updated_at: string;
 }
 
+export interface RemoteModelInfo {
+  id: string;
+  display_name?: string;
+  owned_by?: string;
+}
+
+export interface FetchModelsResponse {
+  models: string[];
+  items: RemoteModelInfo[];
+  endpoint: string;
+}
+
 export interface AIModelTarget {
   provider_id: string;
   model: string;

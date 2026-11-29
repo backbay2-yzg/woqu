@@ -1,16 +1,23 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   FileText,
   History,
+  Loader2,
   MessageSquarePlus,
   Send,
   Sparkles,
+  Square,
   Trash2,
   X,
   XCircle,
 } from 'lucide-react';
+import { MarkdownView } from '@/components/common/MarkdownView';
 import { api, streamSSE } from '@/lib/api';
+import { useI18n } from '@/lib/i18n';
 import { useAppStore } from '@/stores/appStore';
 import type { AIConversation, AIMessage, Citation, PendingAction } from '@/types';
 
@@ -20,8 +27,11 @@ interface AiSidebarProps {
 }
 
 export const AiSidebar: React.FC<AiSidebarProps> = ({ onClose, onNavigatePage }) => {
+  const { t } = useI18n();
   const activePage = useAppStore((s) => s.activePage);
   const refreshActivePage = useAppStore((s) => s.refreshActivePage);
+  const loadTree = useAppStore((s) => s.loadTree);
+  const flushPendingSave = useAppStore((s) => s.flushPendingSave);
 
   const [conversations, setConversations] = useState<AIConversation[]>([]);
   const [activeConvId, setActiveConvId] = useState<string>('');
@@ -29,90 +39,192 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({ onClose, onNavigatePage })
   const [scopeType, setScopeType] = useState<'current_page' | 'folder' | 'all'>('all');
   const [input, setInput] = useState('');
   const [streaming, setStreaming] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
   const [liveAssistantText, setLiveAssistantText] = useState('');
+  const [liveThinking, setLiveThinking] = useState('');
+  const [showThinking, setShowThinking] = useState(false);
   const [liveCitations, setLiveCitations] = useState<Citation[]>([]);
   const [liveActions, setLiveActions] = useState<PendingAction[]>([]);
   const [toolStatus, setToolStatus] = useState<string>('');
+  const [busyActionId, setBusyActionId] = useState<string | null>(null);
+  const [sidebarError, setSidebarError] = useState<string | null>(null);
   const [showConvList, setShowConvList] = useState(false);
+
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const liveAccRef = useRef<string>('');
+  const liveCitationsRef = useRef<Citation[]>([]);
+  const activeConvIdRef = useRef<string>('');
+  activeConvIdRef.current = activeConvId;
+  const convReqSeqRef = useRef(0);
+
+  const resetLiveStream = () => {
+    setStreaming(false);
+    setToolStatus('');
+    setLiveAssistantText('');
+    setLiveThinking('');
+    setShowThinking(false);
+    setLiveCitations([]);
+    setLiveActions([]);
+    liveAccRef.current = '';
+    liveCitationsRef.current = [];
+  };
 
   useEffect(() => {
     void loadConversations();
+    return () => abortRef.current?.abort();
   }, []);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, liveAssistantText, liveActions]);
+  }, [messages, liveAssistantText, liveThinking, liveActions, streaming]);
+
+  useEffect(() => {
+    if (!streaming) {
+      setElapsedSec(0);
+      return;
+    }
+    const startedAt = Date.now();
+    const timer = window.setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [streaming]);
 
   const loadConversations = async () => {
+    const seq = ++convReqSeqRef.current;
     try {
       const list = await api.listConversations();
+      if (seq !== convReqSeqRef.current) return;
       setConversations(list);
       if (list.length > 0) {
         setActiveConvId(list[0].id);
+        activeConvIdRef.current = list[0].id;
         const msgs = await api.listMessages(list[0].id);
+        if (seq !== convReqSeqRef.current || activeConvIdRef.current !== list[0].id) return;
         setMessages(msgs);
       }
-    } catch {
-      // ignore
+    } catch (err) {
+      if (seq !== convReqSeqRef.current) return;
+      setSidebarError(err instanceof Error ? err.message : t('ai.errLoadConvs'));
     }
   };
 
-  const handleSelectConv = async (id: string) => {
+  const handleSelectConv = async (id: string, closeDrawer = true) => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    resetLiveStream();
+    setSidebarError(null);
     setActiveConvId(id);
-    setShowConvList(false);
-    const msgs = await api.listMessages(id);
-    setMessages(msgs);
+    activeConvIdRef.current = id;
+    if (closeDrawer) setShowConvList(false);
+    const seq = ++convReqSeqRef.current;
+    try {
+      const msgs = await api.listMessages(id);
+      if (seq !== convReqSeqRef.current || activeConvIdRef.current !== id) return;
+      setMessages(msgs);
+    } catch (err) {
+      if (seq !== convReqSeqRef.current) return;
+      setSidebarError(err instanceof Error ? err.message : t('ai.errLoadMsgs'));
+    }
   };
 
   const handleNewConv = async () => {
-    const conv = await api.createConversation({
-      title: '新对话',
-      scope_type: scopeType,
-      scope_target_id: activePage?.id || null,
-    });
-    setConversations((prev) => [conv, ...prev]);
-    setActiveConvId(conv.id);
-    setMessages([]);
-    setShowConvList(false);
+    abortRef.current?.abort();
+    abortRef.current = null;
+    resetLiveStream();
+    setSidebarError(null);
+    const seq = ++convReqSeqRef.current;
+    try {
+      const conv = await api.createConversation({
+        title: t('ai.newConvDefault'),
+        scope_type: scopeType,
+        scope_target_id: activePage?.id || null,
+      });
+      if (seq !== convReqSeqRef.current) return;
+      setConversations((prev) => [conv, ...prev]);
+      setActiveConvId(conv.id);
+      activeConvIdRef.current = conv.id;
+      setMessages([]);
+      setShowConvList(false);
+    } catch (err) {
+      if (seq !== convReqSeqRef.current) return;
+      setSidebarError(err instanceof Error ? err.message : t('ai.errCreateConv'));
+    }
+  };
+
+  const handleStop = () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    const partial = liveAccRef.current.trim();
+    if (partial) {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `stopped-${Date.now()}`,
+          conversation_id: activeConvId,
+          role: 'assistant',
+          content: `${partial}\n\n*${t('ai.stoppedNote')}*`,
+          citations: liveCitationsRef.current,
+          pending_actions: [],
+          action_status: 'none',
+          created_at: new Date().toISOString(),
+        },
+      ]);
+    }
+    resetLiveStream();
   };
 
   const handleSend = async () => {
     const text = input.trim();
     if (!text || streaming) return;
 
-    let convId = activeConvId;
-    if (!convId) {
-      const conv = await api.createConversation({
-        title: text.slice(0, 20),
-        scope_type: scopeType,
-        scope_target_id: activePage?.id || null,
-      });
-      setConversations((prev) => [conv, ...prev]);
-      convId = conv.id;
-      setActiveConvId(conv.id);
-    }
+    setSidebarError(null);
+    abortRef.current?.abort();
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
 
-    const tempUserMsg: AIMessage = {
-      id: `local-${Date.now()}`,
-      conversation_id: convId,
-      role: 'user',
-      content: text,
-      citations: [],
-      pending_actions: [],
-      action_status: 'none',
-      created_at: new Date().toISOString(),
-    };
-    setMessages((prev) => [...prev, tempUserMsg]);
-    setInput('');
     setStreaming(true);
+    setToolStatus(t('ai.connecting'));
     setLiveAssistantText('');
+    setLiveThinking('');
+    setShowThinking(false);
     setLiveCitations([]);
     setLiveActions([]);
-    setToolStatus('');
+    liveAccRef.current = '';
+    liveCitationsRef.current = [];
 
+    let convId = activeConvId;
     let acc = '';
+    let receivedTerminal = false;
+
     try {
+      if (!convId) {
+        const conv = await api.createConversation({
+          title: text.slice(0, 20),
+          scope_type: scopeType,
+          scope_target_id: activePage?.id || null,
+        });
+        setConversations((prev) => [conv, ...prev]);
+        convId = conv.id;
+        setActiveConvId(conv.id);
+        activeConvIdRef.current = conv.id;
+        if (ctrl.signal.aborted || abortRef.current !== ctrl) return;
+      }
+
+      const tempUserMsg: AIMessage = {
+        id: `local-${Date.now()}`,
+        conversation_id: convId,
+        role: 'user',
+        content: text,
+        citations: [],
+        pending_actions: [],
+        action_status: 'none',
+        created_at: new Date().toISOString(),
+      };
+      setMessages((prev) => [...prev, tempUserMsg]);
+      setInput('');
+
       await streamSSE(
         `/api/v1/ai/conversations/${convId}/messages`,
         {
@@ -121,27 +233,47 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({ onClose, onNavigatePage })
           scope_target_id: activePage?.id || '',
         },
         {
+          signal: ctrl.signal,
           onEvent: (evt, data) => {
             if (evt === 'citations' && Array.isArray(data)) {
-              setLiveCitations(data as Citation[]);
+              const cits = data as Citation[];
+              liveCitationsRef.current = cits;
+              setLiveCitations(cits);
             } else if (evt === 'tool_status' && data && typeof data === 'object') {
-              const lbl = (data as { label?: string }).label || '调用工具中';
-              setToolStatus(`正在${lbl}...`);
+              const lbl = (data as { label?: string }).label || t('ai.processing');
+              setToolStatus(t('ai.toolWorking', { label: lbl }));
+            } else if (evt === 'thinking' && data && typeof data === 'object' && 'text' in data) {
+              setLiveThinking((prev) => prev + String((data as { text: string }).text));
             } else if (evt === 'delta' && data && typeof data === 'object' && 'text' in data) {
               setToolStatus('');
               acc += String((data as { text: string }).text);
+              liveAccRef.current = acc;
               setLiveAssistantText(acc);
             } else if (evt === 'pending_actions' && Array.isArray(data)) {
               setLiveActions(data as PendingAction[]);
             } else if (evt === 'done' && data && typeof data === 'object') {
+              receivedTerminal = true;
               const saved = data as AIMessage;
-              setMessages((prev) => [...prev, saved]);
+              const hasContent = Boolean(saved.content && saved.content.trim());
+              const hasActions = Boolean(saved.pending_actions && saved.pending_actions.length > 0);
+              const normalized: AIMessage =
+                hasContent || hasActions
+                  ? saved
+                  : {
+                      ...saved,
+                      content: t('ai.emptyReplyWarning'),
+                    };
+              setMessages((prev) => [...prev, normalized]);
               setLiveAssistantText('');
+              setLiveThinking('');
               setLiveCitations([]);
               setLiveActions([]);
               setToolStatus('');
+              liveAccRef.current = '';
+              liveCitationsRef.current = [];
               void api.listConversations().then(setConversations).catch(() => {});
             } else if (evt === 'error' && data && typeof data === 'object' && 'error' in data) {
+              receivedTerminal = true;
               setMessages((prev) => [
                 ...prev,
                 {
@@ -159,43 +291,94 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({ onClose, onNavigatePage })
           },
         },
       );
+
+      if (!receivedTerminal && !ctrl.signal.aborted && abortRef.current === ctrl) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `partial-${Date.now()}`,
+            conversation_id: convId,
+            role: 'assistant',
+            content: acc.trim() ? acc : t('ai.streamInterruptedWarning'),
+            citations: liveCitationsRef.current,
+            pending_actions: [],
+            action_status: 'none',
+            created_at: new Date().toISOString(),
+          },
+        ]);
+      }
     } catch (err) {
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `err-${Date.now()}`,
-          conversation_id: convId,
-          role: 'assistant',
-          content: `⚠️ ${err instanceof Error ? err.message : '对话请求失败'}`,
-          citations: [],
-          pending_actions: [],
-          action_status: 'none',
-          created_at: new Date().toISOString(),
-        },
-      ]);
+      if ((err as Error).name === 'AbortError' || ctrl.signal.aborted || abortRef.current !== ctrl) return;
+      const errMsg = err instanceof Error ? err.message : t('ai.errChat');
+      if (!convId) {
+        setSidebarError(errMsg);
+      } else {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `err-${Date.now()}`,
+            conversation_id: convId,
+            role: 'assistant',
+            content: `⚠️ ${errMsg}`,
+            citations: [],
+            pending_actions: [],
+            action_status: 'none',
+            created_at: new Date().toISOString(),
+          },
+        ]);
+      }
     } finally {
-      setStreaming(false);
-      setToolStatus('');
-      setLiveAssistantText('');
+      if (!ctrl.signal.aborted && abortRef.current === ctrl) {
+        resetLiveStream();
+      }
     }
   };
 
   const handleConfirm = async (msgId: string, actionId: string) => {
+    const convId = activeConvIdRef.current;
+    if (!convId || busyActionId) return;
+    setBusyActionId(actionId);
+    setSidebarError(null);
     try {
-      const res = await api.confirmAction(activeConvId, msgId, actionId);
-      setMessages((prev) => prev.map((m) => (m.id === msgId ? res.message : m)));
-      await refreshActivePage();
+      await flushPendingSave();
+      const res = await api.confirmAction(convId, msgId, actionId);
+      if (activeConvIdRef.current === convId) {
+        setMessages((prev) => prev.map((m) => (m.id === msgId ? res.message : m)));
+      }
+      if (res.action?.tool_name === 'create_page') {
+        await loadTree();
+      } else {
+        await refreshActivePage();
+      }
     } catch (err) {
-      alert(err instanceof Error ? err.message : '执行操作失败');
+      setSidebarError(err instanceof Error ? err.message : t('ai.errConfirmAction'));
+      if (activeConvIdRef.current === convId) {
+        try {
+          const latest = await api.listMessages(convId);
+          if (activeConvIdRef.current === convId) setMessages(latest);
+        } catch {
+          // ignore reload failure
+        }
+      }
+    } finally {
+      setBusyActionId(null);
     }
   };
 
   const handleReject = async (msgId: string, actionId: string) => {
+    const convId = activeConvIdRef.current;
+    if (!convId || busyActionId) return;
+    setBusyActionId(actionId);
+    setSidebarError(null);
     try {
-      const res = await api.rejectAction(activeConvId, msgId, actionId);
-      setMessages((prev) => prev.map((m) => (m.id === msgId ? res.message : m)));
-    } catch {
-      // ignore
+      const res = await api.rejectAction(convId, msgId, actionId);
+      if (activeConvIdRef.current === convId) {
+        setMessages((prev) => prev.map((m) => (m.id === msgId ? res.message : m)));
+      }
+    } catch (err) {
+      setSidebarError(err instanceof Error ? err.message : t('ai.errRejectAction'));
+    } finally {
+      setBusyActionId(null);
     }
   };
 
@@ -205,14 +388,14 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({ onClose, onNavigatePage })
       <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-slate-200 dark:border-zinc-800">
         <div className="flex items-center gap-2 text-xs font-semibold">
           <Sparkles className="w-4 h-4 text-purple-600 dark:text-purple-400" />
-          <span>AI 知识库 Agent</span>
+          <span>{t('ai.title')}</span>
         </div>
         <div className="flex items-center gap-1">
           <button
             type="button"
             onClick={() => setShowConvList((v) => !v)}
             className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-500"
-            title="历史对话"
+            title={t('ai.historyTitle')}
           >
             <History className="w-4 h-4" />
           </button>
@@ -220,13 +403,14 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({ onClose, onNavigatePage })
             type="button"
             onClick={() => void handleNewConv()}
             className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-500"
-            title="新建对话"
+            title={t('ai.newConvTitle')}
           >
             <MessageSquarePlus className="w-4 h-4" />
           </button>
           <button
             type="button"
             onClick={onClose}
+            aria-label={t('common.close')}
             className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-500"
           >
             <X className="w-4 h-4" />
@@ -238,7 +422,7 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({ onClose, onNavigatePage })
       {showConvList && (
         <div className="border-b border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-900/60 max-h-56 overflow-y-auto p-2 space-y-1">
           {conversations.length === 0 ? (
-            <div className="text-xs text-slate-400 p-2 text-center">暂无历史对话</div>
+            <div className="text-xs text-slate-400 p-2 text-center">{t('ai.noHistory')}</div>
           ) : (
             conversations.map((c) => (
               <div
@@ -255,12 +439,24 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({ onClose, onNavigatePage })
                   type="button"
                   onClick={async (e) => {
                     e.stopPropagation();
-                    await api.deleteConversation(c.id);
-                    const next = conversations.filter((x) => x.id !== c.id);
-                    setConversations(next);
-                    if (activeConvId === c.id) {
-                      setActiveConvId(next[0]?.id || '');
-                      setMessages([]);
+                    try {
+                      await api.deleteConversation(c.id);
+                      const next = conversations.filter((x) => x.id !== c.id);
+                      setConversations(next);
+                      if (activeConvIdRef.current === c.id) {
+                        if (next[0]) {
+                          await handleSelectConv(next[0].id, false);
+                        } else {
+                          abortRef.current?.abort();
+                          abortRef.current = null;
+                          resetLiveStream();
+                          setActiveConvId('');
+                          activeConvIdRef.current = '';
+                          setMessages([]);
+                        }
+                      }
+                    } catch (err) {
+                      setSidebarError(err instanceof Error ? err.message : t('ai.errDeleteConv'));
                     }
                   }}
                   className="p-1 text-slate-400 hover:text-rose-500"
@@ -275,12 +471,12 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({ onClose, onNavigatePage })
 
       {/* Scope Bar */}
       <div className="flex items-center gap-1 px-3 py-2 border-b border-slate-100 dark:border-zinc-800/80 text-[11px]">
-        <span className="text-slate-400 mr-1">检索范围:</span>
+        <span className="text-slate-400 mr-1">{t('ai.scopeLabel')}</span>
         {(
           [
-            { k: 'current_page', l: '当前页' },
-            { k: 'folder', l: '当前目录' },
-            { k: 'all', l: '全部知识库' },
+            { k: 'current_page', l: t('ai.scope.current_page') },
+            { k: 'folder', l: t('ai.scope.folder') },
+            { k: 'all', l: t('ai.scope.all') },
           ] as const
         ).map((s) => (
           <button
@@ -300,20 +496,30 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({ onClose, onNavigatePage })
 
       {/* Messages */}
       <div className="flex-1 overflow-y-auto p-3.5 space-y-4">
+        {sidebarError && (
+          <div className="flex items-start gap-2 rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-xs text-rose-700 dark:text-rose-200">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span className="flex-1 break-all">{sidebarError}</span>
+            <button
+              type="button"
+              onClick={() => setSidebarError(null)}
+              className="text-rose-400 hover:text-rose-600"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
         {messages.length === 0 && !streaming && (
           <div className="py-8 px-2 text-center space-y-3">
             <div className="w-10 h-10 mx-auto rounded-2xl bg-purple-50 dark:bg-purple-950/50 flex items-center justify-center text-purple-600">
               <Sparkles className="w-5 h-5" />
             </div>
             <div className="text-xs font-medium text-slate-600 dark:text-zinc-300">
-              问我任何知识库问题，或让我帮你整理文档与任务
+              {t('ai.welcomePrompt')}
             </div>
             <div className="space-y-1.5 text-[11px]">
-              {[
-                '帮我总结当前页面的核心重点和待办',
-                '根据全库笔记整理一份本周进展报告并新建页面',
-                '把当前页面的行动项添加到项目任务看板数据库',
-              ].map((q) => (
+              {[t('ai.suggest1'), t('ai.suggest2'), t('ai.suggest3')].map((q) => (
                 <button
                   key={q}
                   type="button"
@@ -331,6 +537,7 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({ onClose, onNavigatePage })
           <MessageBubble
             key={m.id}
             msg={m}
+            busyActionId={busyActionId}
             onNavigatePage={onNavigatePage}
             onConfirm={(actionId) => void handleConfirm(m.id, actionId)}
             onReject={(actionId) => void handleReject(m.id, actionId)}
@@ -342,17 +549,53 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({ onClose, onNavigatePage })
             {liveCitations.length > 0 && (
               <CitationPills citations={liveCitations} onNavigatePage={onNavigatePage} />
             )}
-            {toolStatus && (
-              <div className="text-[11px] text-purple-600 dark:text-purple-300 flex items-center gap-1.5 animate-pulse">
-                <Sparkles className="w-3 h-3" />
-                <span>{toolStatus}</span>
+
+            <div className="rounded-xl border border-purple-200/70 dark:border-purple-900/50 bg-purple-50/60 dark:bg-purple-950/25 px-3 py-2 space-y-1.5">
+              <div className="flex items-center justify-between gap-2 text-[11px] text-purple-700 dark:text-purple-300">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  <span className="truncate font-medium">
+                    {toolStatus ||
+                      (liveAssistantText
+                        ? t('ai.generating')
+                        : liveThinking
+                          ? t('ai.deepThinking')
+                          : t('ai.connectingModel'))}
+                  </span>
+                </div>
+                <span className="text-[10px] opacity-75 shrink-0 tabular-nums">{elapsedSec}s</span>
               </div>
-            )}
+
+              {liveThinking && (
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => setShowThinking((v) => !v)}
+                    className="inline-flex items-center gap-1 text-[10px] text-purple-600/80 dark:text-purple-300/80 hover:underline"
+                  >
+                    {showThinking ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
+                    <span>{showThinking ? t('ai.hideThinking') : t('ai.showThinking')}</span>
+                  </button>
+                  {showThinking && (
+                    <div className="mt-1 rounded-lg bg-white/80 dark:bg-zinc-900/60 border border-purple-100 dark:border-purple-900/40 p-2 text-[11px] text-slate-500 dark:text-zinc-400 max-h-28 overflow-y-auto whitespace-pre-wrap">
+                      {liveThinking}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
             {liveAssistantText && (
-              <div className="rounded-xl bg-slate-50 dark:bg-zinc-800/60 p-3 text-xs leading-relaxed whitespace-pre-wrap">
-                {liveAssistantText}
+              <div className="rounded-xl bg-slate-50 dark:bg-zinc-800/60 p-3">
+                <MarkdownView
+                  content={liveAssistantText}
+                  size="xs"
+                  citations={liveCitations}
+                  onNavigatePage={onNavigatePage}
+                />
               </div>
             )}
+
             {liveActions.map((act) => (
               <ActionCard key={act.id} action={act} disabled />
             ))}
@@ -369,22 +612,33 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({ onClose, onNavigatePage })
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                 e.preventDefault();
                 void handleSend();
               }
             }}
-            placeholder="提问知识库或下达 Agent 任务 (Enter 发送)..."
+            placeholder={t('ai.inputPlaceholder')}
             className="flex-1 bg-transparent text-xs outline-none resize-none leading-relaxed"
           />
-          <button
-            type="button"
-            disabled={streaming || !input.trim()}
-            onClick={() => void handleSend()}
-            className="p-2 rounded-lg bg-purple-600 hover:bg-purple-700 disabled:opacity-40 text-white transition shrink-0"
-          >
-            <Send className="w-3.5 h-3.5" />
-          </button>
+          {streaming ? (
+            <button
+              type="button"
+              onClick={handleStop}
+              title={t('ai.stopTitle')}
+              className="p-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white transition shrink-0"
+            >
+              <Square className="w-3.5 h-3.5 fill-current" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={!input.trim()}
+              onClick={() => void handleSend()}
+              className="p-2 rounded-lg bg-purple-600 hover:bg-purple-700 disabled:opacity-40 text-white transition shrink-0"
+            >
+              <Send className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
       </div>
     </div>
@@ -393,10 +647,11 @@ export const AiSidebar: React.FC<AiSidebarProps> = ({ onClose, onNavigatePage })
 
 const MessageBubble: React.FC<{
   msg: AIMessage;
+  busyActionId: string | null;
   onNavigatePage: (pageId: string) => void;
   onConfirm: (actionId: string) => void;
   onReject: (actionId: string) => void;
-}> = ({ msg, onNavigatePage, onConfirm, onReject }) => {
+}> = ({ msg, busyActionId, onNavigatePage, onConfirm, onReject }) => {
   if (msg.role === 'user') {
     return (
       <div className="flex justify-end">
@@ -413,14 +668,20 @@ const MessageBubble: React.FC<{
         <CitationPills citations={msg.citations} onNavigatePage={onNavigatePage} />
       )}
       {msg.content && (
-        <div className="rounded-xl bg-slate-50 dark:bg-zinc-800/60 p-3 text-xs leading-relaxed whitespace-pre-wrap text-slate-800 dark:text-zinc-100">
-          {msg.content}
+        <div className="rounded-xl bg-slate-50 dark:bg-zinc-800/60 p-3">
+          <MarkdownView
+            content={msg.content}
+            size="xs"
+            citations={msg.citations}
+            onNavigatePage={onNavigatePage}
+          />
         </div>
       )}
       {msg.pending_actions?.map((act) => (
         <ActionCard
           key={act.id}
           action={act}
+          disabled={busyActionId === act.id}
           onConfirm={() => onConfirm(act.id)}
           onReject={() => onReject(act.id)}
           onNavigateResult={(id) => onNavigatePage(id)}
@@ -458,6 +719,7 @@ const ActionCard: React.FC<{
   onReject?: () => void;
   onNavigateResult?: (pageId: string) => void;
 }> = ({ action, disabled, onConfirm, onReject, onNavigateResult }) => {
+  const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
 
   return (
@@ -476,12 +738,12 @@ const ActionCard: React.FC<{
           }`}
         >
           {action.status === 'executed'
-            ? '已执行'
+            ? t('ai.action.executed')
             : action.status === 'rejected'
-              ? '已取消'
+              ? t('ai.action.rejected')
               : action.status === 'failed'
-                ? '失败'
-                : '待确认'}
+                ? t('ai.action.failed')
+                : t('ai.action.pending')}
         </span>
       </div>
 
@@ -490,7 +752,7 @@ const ActionCard: React.FC<{
         onClick={() => setExpanded((v) => !v)}
         className="text-[11px] text-slate-500 hover:underline"
       >
-        {expanded ? '收起变更详情' : '查看变更预览'}
+        {expanded ? t('ai.action.hideDiff') : t('ai.action.showDiff')}
       </button>
 
       {expanded && (
@@ -508,7 +770,7 @@ const ActionCard: React.FC<{
               onClick={() => onNavigateResult(action.result_id!)}
               className="text-blue-600 hover:underline"
             >
-              前往查看
+              {t('ai.action.viewResult')}
             </button>
           )}
         </div>
@@ -522,7 +784,7 @@ const ActionCard: React.FC<{
             className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-medium"
           >
             <CheckCircle2 className="w-3.5 h-3.5" />
-            确认执行
+            {t('ai.action.confirm')}
           </button>
           <button
             type="button"
@@ -530,7 +792,7 @@ const ActionCard: React.FC<{
             className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-zinc-700 hover:bg-slate-100 dark:hover:bg-zinc-800 text-[11px]"
           >
             <XCircle className="w-3.5 h-3.5" />
-            取消
+            {t('common.cancel')}
           </button>
         </div>
       )}

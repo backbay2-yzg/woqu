@@ -44,7 +44,10 @@ export const TableView: React.FC<TableViewProps> = ({
     const vals = rows.map((r) => resolveCellValue(r, prop, schema, relatedDatabases));
     const filled = vals.filter((v) => v !== null && v !== undefined && v !== '' && !(Array.isArray(v) && v.length === 0));
     if (kind === 'filled') return `非空 ${filled.length}`;
-    const nums = filled.map((v) => Number(v)).filter((n) => !Number.isNaN(n));
+    const nums = filled
+      .filter((v) => typeof v === 'number' || typeof v === 'boolean' || (typeof v === 'string' && v.trim() !== ''))
+      .map((v) => Number(v))
+      .filter((n) => Number.isFinite(n));
     if (nums.length === 0) return '—';
     const sum = nums.reduce((a, b) => a + b, 0);
     if (kind === 'sum') return `合计 ${Number(sum.toFixed(2))}`;
@@ -144,13 +147,13 @@ export const TableView: React.FC<TableViewProps> = ({
                     <select
                       value={kind}
                       onChange={(e) => setColAggs((p) => ({ ...p, [prop.id]: e.target.value as AggKind }))}
-                      className="bg-transparent outline-none text-[10px] text-slate-400 hover:text-slate-600 cursor-pointer"
+                      className="bg-transparent dark:bg-zinc-900 outline-none text-[10px] text-slate-500 dark:text-zinc-300 hover:text-slate-700 dark:hover:text-zinc-100 rounded px-1 py-0.5 cursor-pointer"
                     >
-                      <option value="none">计算</option>
-                      <option value="count">计数</option>
-                      <option value="filled">非空</option>
-                      <option value="sum">求和</option>
-                      <option value="avg">均值</option>
+                      <option value="none" className="bg-white dark:bg-zinc-900 text-slate-700 dark:text-zinc-100">计算</option>
+                      <option value="count" className="bg-white dark:bg-zinc-900 text-slate-700 dark:text-zinc-100">计数</option>
+                      <option value="filled" className="bg-white dark:bg-zinc-900 text-slate-700 dark:text-zinc-100">非空</option>
+                      <option value="sum" className="bg-white dark:bg-zinc-900 text-slate-700 dark:text-zinc-100">求和</option>
+                      <option value="avg" className="bg-white dark:bg-zinc-900 text-slate-700 dark:text-zinc-100">均值</option>
                     </select>
                   </div>
                 </td>

@@ -1,5 +1,4 @@
 @import "tailwindcss";
-@import "katex/dist/katex.min.css";
 
 @custom-variant dark (&:where(.dark, .dark *));
 
@@ -169,22 +168,105 @@
   font-size: inherit;
 }
 
-.woqu-editor .ProseMirror table {
+/* Syntax Highlighting (lowlight / highlight.js One Dark palette for #1e2430 code blocks) */
+.woqu-editor .ProseMirror pre .hljs-comment,
+.woqu-editor .ProseMirror pre .hljs-quote {
+  color: #7f848e;
+  font-style: italic;
+}
+
+.woqu-editor .ProseMirror pre .hljs-keyword,
+.woqu-editor .ProseMirror pre .hljs-selector-tag,
+.woqu-editor .ProseMirror pre .hljs-doctag,
+.woqu-editor .ProseMirror pre .hljs-formula {
+  color: #c678dd;
+}
+
+.woqu-editor .ProseMirror pre .hljs-section,
+.woqu-editor .ProseMirror pre .hljs-name,
+.woqu-editor .ProseMirror pre .hljs-selector-id,
+.woqu-editor .ProseMirror pre .hljs-selector-class,
+.woqu-editor .ProseMirror pre .hljs-tag,
+.woqu-editor .ProseMirror pre .hljs-subst {
+  color: #e06c75;
+}
+
+.woqu-editor .ProseMirror pre .hljs-literal,
+.woqu-editor .ProseMirror pre .hljs-symbol,
+.woqu-editor .ProseMirror pre .hljs-bullet,
+.woqu-editor .ProseMirror pre .hljs-link,
+.woqu-editor .ProseMirror pre .hljs-meta {
+  color: #56b6c2;
+}
+
+.woqu-editor .ProseMirror pre .hljs-string,
+.woqu-editor .ProseMirror pre .hljs-regexp,
+.woqu-editor .ProseMirror pre .hljs-addition,
+.woqu-editor .ProseMirror pre .hljs-attribute,
+.woqu-editor .ProseMirror pre .hljs-meta .hljs-string {
+  color: #98c379;
+}
+
+.woqu-editor .ProseMirror pre .hljs-attr,
+.woqu-editor .ProseMirror pre .hljs-variable,
+.woqu-editor .ProseMirror pre .hljs-template-variable,
+.woqu-editor .ProseMirror pre .hljs-type,
+.woqu-editor .ProseMirror pre .hljs-selector-attr,
+.woqu-editor .ProseMirror pre .hljs-selector-pseudo,
+.woqu-editor .ProseMirror pre .hljs-number {
+  color: #d19a66;
+}
+
+.woqu-editor .ProseMirror pre .hljs-title,
+.woqu-editor .ProseMirror pre .hljs-title.class_,
+.woqu-editor .ProseMirror pre .hljs-built_in,
+.woqu-editor .ProseMirror pre .hljs-class .hljs-title {
+  color: #e5c07b;
+}
+
+.woqu-editor .ProseMirror pre .hljs-title.function_,
+.woqu-editor .ProseMirror pre .hljs-function .hljs-title {
+  color: #61afef;
+}
+
+.woqu-editor .ProseMirror pre .hljs-deletion {
+  color: #f87171;
+  background: rgba(248, 113, 113, 0.14);
+}
+
+.woqu-editor .ProseMirror pre .hljs-addition {
+  background: rgba(152, 195, 121, 0.14);
+}
+
+.woqu-editor .ProseMirror pre .hljs-punctuation,
+.woqu-editor .ProseMirror pre .hljs-operator {
+  color: #abb2bf;
+}
+
+.woqu-editor .ProseMirror pre .hljs-emphasis {
+  font-style: italic;
+}
+
+.woqu-editor .ProseMirror pre .hljs-strong {
+  font-weight: 700;
+}
+
+.woqu-editor .ProseMirror .tableWrapper table {
   border-collapse: collapse;
   width: 100%;
   margin: 0.8rem 0;
   table-layout: fixed;
 }
 
-.woqu-editor .ProseMirror th,
-.woqu-editor .ProseMirror td {
+.woqu-editor .ProseMirror .tableWrapper th,
+.woqu-editor .ProseMirror .tableWrapper td {
   border: 1px solid var(--woqu-border);
   padding: 0.45rem 0.65rem;
   vertical-align: top;
   min-width: 80px;
 }
 
-.woqu-editor .ProseMirror th {
+.woqu-editor .ProseMirror .tableWrapper th {
   background: var(--woqu-sidebar);
   font-weight: 600;
 }
