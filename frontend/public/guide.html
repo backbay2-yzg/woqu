@@ -661,7 +661,7 @@
       { group: '高级排版', name: '折叠块 (Toggle)', keys: 'toggle, collapse, 折叠', desc: '可展开/收起的嵌套详情块' },
       { group: '高级排版', name: '两栏分栏布局', keys: 'col, columns, 2col, 两栏', desc: '左右并排双栏排版（移动端自适应单列）' },
       { group: '高级排版', name: '三栏分栏布局', keys: 'col3, columns3, 三栏', desc: '三列并排分栏容器' },
-      { group: '高级排版', name: '普通表格', keys: 'table, biaoge, 表格', desc: '插入带表头的 3×3 文档表格' },
+      { group: '高级排版', name: '普通表格', keys: 'table, biaoge, 表格', desc: '插入带表头的 3×3 文档表格，选中单元格自动弹出上下文行列操作工具栏' },
       { group: '高级排版', name: '代码块', keys: 'code, codeblock, 代码', desc: 'Lowlight 语法高亮代码块 + 一键复制' },
       { group: '高级排版', name: 'Mermaid 流程图', keys: 'mermaid, diagram, 流程图', desc: '编辑 Mermaid 源码并实时渲染矢量图表' },
       { group: '高级排版', name: 'LaTeX 数学公式块', keys: 'math, latex, katex, 公式', desc: 'KaTeX 块级公式居中渲染' },
@@ -741,16 +741,16 @@
           <h2>核心技术架构</h2>
           <div class="card-grid">
             <div class="info-card">
-              <h4>⚡ 轻量纯 Go 单二进制</h4>
-              <p>基于 Go + Chi + <code>modernc.org/sqlite</code>（免 CGO），通过 <code>go:embed</code> 将前端产物打包进单个可执行文件。</p>
+              <h4>⚡ 轻量纯 Go 与 WAL 读写分离</h4>
+              <p>基于模块化 Go + Chi + <code>modernc.org/sqlite</code>（免 CGO）及 <b>SQLite WAL 读写分离连接池</b>（<code>ReadDB()</code>），通过 <code>go:embed</code> 打包按需懒加载前端，单文件即可运行。</p>
             </div>
             <div class="info-card">
               <h4>🔎 CJK 中文分词 + 向量混合</h4>
               <p>内置 <code>SegmentCJK</code> 中文分词接入 SQLite FTS5 BM25，支持可选 Embedding 向量 BLOB 通过 RRF 算法混合检索。</p>
             </div>
             <div class="info-card">
-              <h4>🔒 数据完全掌握在自己手里</h4>
-              <p>所有文档、数据库与附件存储在 <code>data/</code>，AI API Key 使用 AES-256-GCM 加密存库，支持一键热备份打包迁移。</p>
+              <h4>🔒 数据掌控、双语与并发保护</h4>
+              <p>支持<b>中英双语 (<code>zh-CN</code> / <code>en</code>)</b>、<b>跟随系统主题 (<code>system</code>)</b>、<b>乐观并发冲突保护 (HTTP 409)</b> 与<b>孤儿附件清理</b>；AI API Key 经 AES-256-GCM 加密落库。</p>
             </div>
           </div>
 
@@ -774,11 +774,13 @@
         title: '工作区界面与知识库效率',
         tags: ['页面树', '搜索', '图谱', '版本回滚'],
         html: `
-          <h2>三栏界面与页面树管理</h2>
+          <h2>三栏界面、双语切换与系统主题</h2>
           <ul>
-            <li><b>左侧导航栏</b>：包含工作区名称、浅/深主题开关、全局搜索入口 <code>⌘K</code>、收藏夹、无限层级页面树与底部工具区。</li>
+            <li><b>中英双语与三态主题</b>：登录页、侧边栏底部、系统设置与公开分享页均提供 <code>中 / EN</code> 即时切换；主题支持 <b>浅色 (<code>light</code>) / 深色 (<code>dark</code>) / 跟随系统 (<code>system</code>)</b>，跟随系统模式实时联动 Mermaid 图表与知识图谱配色。</li>
+            <li><b>左侧导航栏与目录持久化</b>：包含工作区名称、主题开关、全局搜索入口 <code>⌘K</code>、收藏夹、无限层级页面树与底部工具区。文件夹展开/折叠状态自动持久化在本地，打开深层子页时自动展开祖先路径。</li>
             <li><b>拖拽调整层级</b>：在页面树中直接拖放任意页面到另一页面上，即可将其移动为子页面（自动防循环移动）。悬停页面行可快速点击 <code>+</code> 新建子页、复制副本或移入回收站。</li>
-            <li><b>右侧按需面板</b>：顶部工具栏可随时展开或收起 <b>大纲 (TOC)</b>、<b>反向链接</b> 与 <b>AI 助手</b>，支持标准阅读宽度与宽屏画布一键切换。</li>
+            <li><b>乐观并发冲突保护 (HTTP 409)</b>：自动保存携带 <code>expected_updated_at</code> 版本校验。若多标签页或 AI Agent 并发修改了同一页面，顶部会弹出非破坏性冲突横幅，支持一键 <b>重新加载最新内容</b> 或 <b>强制覆盖保存</b>。</li>
+            <li><b>右侧按需面板（含移动端）</b>：顶部工具栏可随时展开或收起 <b>大纲 (TOC)</b>、<b>反向链接</b> 与 <b>AI 助手</b>，移动端同样支持大纲与反链弹层；支持标准阅读宽度与宽屏画布一键切换。</li>
           </ul>
 
           <h2>全局混合搜索 (Cmd/Ctrl + K)</h2>
@@ -831,6 +833,9 @@
             </table>
           </div>
 
+          <h2>上下文表格工具栏与 Markdown 往返增强</h2>
+          <p>将光标置于文档内任意表格单元格时，顶部会自动吸附显示<b>上下文表格工具栏</b>，支持一键<b>上方/下方插入行</b>、<b>删除行</b>、<b>左侧/右侧插入列</b>、<b>删除列</b>与<b>删除整表</b>。同时 Markdown 导入已原生支持 <code>*斜体*</code>、<code>~~删除线~~</code>、行内 <code>$公式$</code> 与 <code>&lt;details&gt;</code> 折叠块，HTML 导出完整渲染公式块与多栏分栏。</p>
+
           <h2>划词浮动工具栏与 AI Diff 预览</h2>
           <p>用鼠标选中任意一段文字，上方会弹出纯 React Portal 浮动工具栏，提供加粗/斜体/下划线/删除线/行内代码/高亮/超链接，以及 <b>「AI 优化」</b> 下拉菜单。调用后在页面下方实时展示<b>红删绿增的词级 Diff 预览</b>，支持一键 <b>替换选中</b>、<b>插入下方</b>、<b>重新生成</b> 或 <b>丢弃</b>。</p>
 
@@ -853,14 +858,15 @@
           <h2>四大核心视图</h2>
           <div class="card-grid">
             <div class="info-card"><h4>📊 表格视图</h4><p>全字段原地编辑、点击新增选项、+ 字段扩展列，支持底栏计数/非空/求和/均值聚合。</p></div>
-            <div class="info-card"><h4>📌 看板视图</h4><p>按单选或复选框分组，支持拖放卡片跨列自动变更状态，每列支持快速新增卡片。</p></div>
+            <div class="info-card"><h4>📌 看板视图</h4><p>按单选或复选框分组，支持带 <code>&lt;DragOverlay&gt;</code> 悬浮卡片预览的跨列拖拽改状态，每列支持快速新增卡片。</p></div>
             <div class="info-card"><h4>📅 日历视图</h4><p>月视图映射日期字段，悬停任意日期右上角 + 号即可新建该日行程与任务。</p></div>
             <div class="info-card"><h4>🖼️ 画廊视图</h4><p>卡片网格展示封面或正文摘要与关键属性标签，适合项目案例与灵感收藏。</p></div>
           </div>
 
-          <h2>18 种字段类型与双向关联</h2>
+          <h2>18 种字段类型、12 种筛选与双向关联</h2>
           <ul>
             <li><b>基础与联系字段</b>：<code>title</code>（主列）、<code>text</code>、<code>number</code>（支持人民币 <code>¥</code> / 百分比 <code>%</code>）、<code>select</code>、<code>multi_select</code>、<code>date</code>、<code>checkbox</code>、<code>url</code>、<code>email</code>、<code>phone</code>、<code>person</code>、<code>files</code>、<code>created_time</code>、<code>updated_time</code>。</li>
+            <li><b>12 种条件筛选与多列排序</b>：视图筛选器完整支持 <code>包含/不包含/等于/不等于/大于/大于等于/小于/小于等于/为空/非空/已勾选/未勾选</code> 共 12 种运算及多字段排序并持久化保存。</li>
             <li><b>双向关联 (Relation)</b>：在字段设置中勾选「开启双向关联」后，系统自动在目标数据库生成反向关联列；任意一端增删关联项都在数据库事务内双向同步。</li>
             <li><b>汇总 (Rollup)</b>：基于关联列对目标库字段执行 14 种汇总：<code>count_all</code>、<code>count_values</code>、<code>count_unique</code>、<code>count_empty</code>、<code>percent_not_empty</code>、<code>percent_empty</code>、<code>sum</code>、<code>avg</code>、<code>median</code>、<code>min</code>、<code>max</code>、<code>range</code>、<code>show_original</code>、<code>show_unique</code>。</li>
             <li><b>AI 自动生成列 (ai_autofill)</b>：配置 Prompt 与源上下文列后，点击工具栏「AI 填充」即可批量或单行生成摘要/结论。</li>
@@ -921,9 +927,11 @@ round(prop("单价") * prop("数量") * 1.13, 2)</code></pre>
           <div class="filter-bar" id="aiPresetTabs"></div>
           <div class="callout callout-blue" id="aiPresetDetail" style="flex-direction:column;gap:6px;"></div>
 
-          <h2>按任务路由与向量混合检索</h2>
+          <h2>远程拉取模型、按任务路由与实时思考展示</h2>
           <ul>
+            <li><b>一键拉取远程模型 (ModelMultiSelect)</b>：填写 Base URL 与 API Key 后点击「拉取远程模型」，后端自动通过 <code>POST /api/v1/ai/providers/models</code> 获取可用模型清单，支持搜索与多选勾选。</li>
             <li><b>5 个任务槽位</b>：可分别为 <code>RAG 对话 &amp; Agent</code>、<code>划词润色 / 斜杠写作</code>、<code>页面摘要 &amp; 待办</code>、<code>多维表自动填充</code> 与 <code>Embedding 向量模型</code> 指派不同模型。</li>
+            <li><b>实时推理思考展示 (thinking)</b>：接入 DeepSeek Reasoner、Claude 或 Gemini 思考模型时，对话侧边栏、摘要卡片与 Diff 面板自动流式展示可折叠的思考过程。</li>
             <li><b>RRF 混合检索</b>：提问时支持切换作用域（<b>当前页 / 当前目录 / 全部知识库</b>），同时合并 SQLite CJK FTS5 BM25 与 Float32 向量余弦相似度排名；即使不配 Embedding 也可顺畅运行纯全文检索。</li>
           </ul>
 
@@ -952,11 +960,13 @@ round(prop("单价") * prop("数量") * 1.13, 2)</code></pre>
           <h2>单页只读公开分享</h2>
           <p>点击页面右上角分享图标，可生成独立 <code>/share/&lt;token&gt;</code> 只读页面（内嵌多维表同步只读展示），支持<b>设置访问密码、设置过期时间、统计访问次数以及随时撤销</b>。</p>
 
-          <h2>导入导出与 Notion 迁移</h2>
+          <h2>模板预览、导入导出与孤儿附件清理</h2>
           <ul>
-            <li><b>单页导出</b>：支持导出含 Frontmatter 的 Markdown、带样式的独立 HTML，或通过「打印 / 导出 PDF」利用内置 <code>@media print</code> 排版零依赖保存 PDF。</li>
+            <li><b>模板中心内容预览</b>：在模板库选中内置或自定义模板时，右侧直接渲染结构化正文预览，确认后一键实例化。</li>
+            <li><b>单页导出</b>：支持导出含 Frontmatter 的 Markdown、带样式（含公式块与多栏布局）的独立 HTML，或通过「打印 / 导出 PDF」利用内置 <code>@media print</code> 排版零依赖保存 PDF。</li>
             <li><b>Notion Export Zip 导入</b>：自动识别层级目录、剥离 32 位十六进制后缀、导入图片到 <code>uploads/</code>、修复内部链接为 <code>[[pageMention]]</code>，并将 CSV 自动转为多维数据库。</li>
-            <li><b>整库热备份与还原</b>：通过 SQLite 原生 <code>VACUUM INTO</code> 连同 <code>uploads/</code> 打包为 <code>.zip</code>；还原时先校验文件合法性并防 Zip Slip，通过后原子热切换。</li>
+            <li><b>一键清理孤儿附件 (<code>POST /api/v1/assets/cleanup</code>)</b>：在「系统与 AI 设置 → 外观与工作区」中点击<b>清理孤儿附件</b>（或调用 <code>POST /api/v1/assets/cleanup?force=1</code>），系统会原子扫描活跃页面与历史版本快照，安全回收未被引用的残留图片/附件并汇报释放空间。</li>
+            <li><b>整库热备份与还原</b>：通过 SQLite 原生 <code>VACUUM INTO</code> 连同 <code>uploads/</code> 打包为 <code>.zip</code>；还原时先校验文件合法性并防 Zip Slip，通过后原子热切换读写连接池。<b>跨主机迁移</b>时请同步保留原 <code>data/.secrets.json</code> 或相同 <code>WOQU_MASTER_KEY</code>，以便解密已保存的 AI API Key。</li>
           </ul>
         `,
       },
@@ -974,13 +984,23 @@ round(prop("单价") * prop("数量") * 1.13, 2)</code></pre>
               <tbody>
                 <tr><td><code>WOQU_PORT</code></td><td><code>8080</code></td><td>HTTP 监听端口</td></tr>
                 <tr><td><code>WOQU_DATA_DIR</code></td><td><code>./data</code></td><td>数据库、上传附件与 <code>.secrets.json</code> 存放目录</td></tr>
-                <tr><td><code>WOQU_INITIAL_PASSWORD</code></td><td>空</td><td>可选：首次启动自动初始化管理员密码</td></tr>
-                <tr><td><code>WOQU_MASTER_KEY</code></td><td>自动生成</td><td>AES-256-GCM 加密主密钥（不设则自动持久化在 <code>data/.secrets.json</code>）</td></tr>
-                <tr><td><code>WOQU_JWT_SECRET</code></td><td>自动生成</td><td>JWT 签名密钥</td></tr>
-                <tr><td><code>WOQU_ALLOW_PRIVATE_CLIP</code></td><td><code>false</code></td><td>设为 <code>true</code> 允许剪藏内网地址</td></tr>
+                <tr><td><code>WOQU_INITIAL_PASSWORD</code></td><td>空</td><td>可选：首次启动自动初始化管理员密码（须 ≥ 8 字符且 ≤ 72 字节）</td></tr>
+                <tr><td><code>WOQU_MASTER_KEY</code></td><td>自动生成</td><td>AES-256-GCM 加密主密钥（64 位 Hex 或任意口令经 SHA-256 派生；不设则自动持久化在 <code>data/.secrets.json</code>）</td></tr>
+                <tr><td><code>WOQU_JWT_SECRET</code></td><td>自动生成</td><td>JWT HS256 签名密钥</td></tr>
+                <tr><td><code>WOQU_TRUSTED_PROXIES</code></td><td>空</td><td>逗号分隔的可信反向代理 IP/CIDR（如 <code>127.0.0.1,172.16.0.0/12</code>），用于可信读取 <code>X-Forwarded-*</code></td></tr>
+                <tr><td><code>WOQU_ALLOWED_ORIGINS</code></td><td>空</td><td>逗号分隔的生产环境允许跨域 Origin 列表（如 <code>https://notes.example.com</code>）</td></tr>
+                <tr><td><code>WOQU_DEV</code></td><td><code>false</code></td><td>设为 <code>1</code> 或 <code>true</code> 开启本地开发模式 CORS（仅放行 localhost/127.0.0.1/::1）</td></tr>
+                <tr><td><code>WOQU_ALLOW_PRIVATE_CLIP</code></td><td><code>false</code></td><td>设为 <code>1</code> 或 <code>true</code> 允许剪藏私有/回环内网地址</td></tr>
               </tbody>
             </table>
           </div>
+
+          <h2>关键运维接口与 SQLite WAL 架构</h2>
+          <ul>
+            <li><b>SQLite WAL 读写分离连接池</b>：写操作走单写连接，全文检索（FTS5）、向量检索与页面树查询走独立的 <code>query_only</code> 只读连接池（<code>ReadDB()</code>，<code>MaxOpenConns=4</code>），热备份还原时自动原子重建。</li>
+            <li><b>页面乐观并发更新 (<code>PATCH /api/v1/pages/{id}</code>)</b>：请求体可选传入 <code>expected_updated_at</code>；若检测到并发修改则返回 HTTP <code>409 Conflict</code>（含 <code>code: "conflict"</code> 与 <code>current_updated_at</code>）。</li>
+            <li><b>孤儿附件垃圾回收 (<code>POST /api/v1/assets/cleanup</code>)</b>：默认清理超过 1 小时的无引用附件，传 <code>?force=1</code> 立即清理并返回 <code>deleted_count</code> 与 <code>freed_bytes</code>。</li>
+          </ul>
 
           <h2>Nginx 反向代理关键配置（保证 AI 流式输出）</h2>
           <div class="code-wrap">

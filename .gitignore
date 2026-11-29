@@ -3,13 +3,18 @@ data/
 _e2e_tmp/
 .env
 .env.*
+!.env.example
 *.log
+
+# Local test/audit reports containing machine-specific paths
+woqu_test_report.md
 
 # Compiled binaries
 /woqu.exe
 /woqu
 *.exe
 *.out
+dist/
 
 # Frontend build artifacts & dependencies
 frontend/node_modules/

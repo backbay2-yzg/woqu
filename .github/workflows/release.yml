@@ -1,0 +1,156 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build-binaries:
+    name: Build Cross-Platform Binaries & Publish Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify docs sync
+        run: |
+          diff -u docs/index.html frontend/public/guide.html
+          node scripts/sync-docs.mjs --check
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+          npx tsc --noEmit
+          pnpm test
+          pnpm build
+
+      - name: Embed frontend into backend static directory
+        run: |
+          rm -rf backend/internal/static/dist/*
+          cp -R frontend/dist/. backend/internal/static/dist/
+          touch backend/internal/static/dist/.gitkeep
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: backend/go.sum
+
+      - name: Run Go tests
+        working-directory: backend
+        run: go vet ./... && go test -race -count=1 ./...
+
+      - name: Cross-compile single binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME}"
+          COMMIT="$(git rev-parse --short HEAD)"
+          BUILD_TIME="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          LDFLAGS="-s -w -X woqu/backend/internal/version.Version=${VERSION} -X woqu/backend/internal/version.Commit=${COMMIT} -X woqu/backend/internal/version.BuildTime=${BUILD_TIME}"
+
+          mkdir -p dist
+          TARGETS=(
+            "linux amd64"
+            "linux arm64"
+            "darwin amd64"
+            "darwin arm64"
+            "windows amd64"
+          )
+
+          for target in "${TARGETS[@]}"; do
+            read -r GOOS GOARCH <<< "${target}"
+            EXT=""
+            if [[ "${GOOS}" == "windows" ]]; then
+              EXT=".exe"
+            fi
+            BIN_NAME="woqu${EXT}"
+            STAGE_DIR="dist/woqu_${VERSION}_${GOOS}_${GOARCH}"
+            mkdir -p "${STAGE_DIR}"
+
+            echo "Building ${GOOS}/${GOARCH}..."
+            (
+              cd backend
+              CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" \
+                go build -trimpath -ldflags="${LDFLAGS}" -o "../${STAGE_DIR}/${BIN_NAME}" ./cmd/woqu
+            )
+            cp LICENSE README.md README_en.md "${STAGE_DIR}/"
+
+            if [[ "${GOOS}" == "windows" ]]; then
+              (cd dist && zip -qr "woqu_${VERSION}_${GOOS}_${GOARCH}.zip" "woqu_${VERSION}_${GOOS}_${GOARCH}")
+            else
+              tar -C dist -czf "dist/woqu_${VERSION}_${GOOS}_${GOARCH}.tar.gz" "woqu_${VERSION}_${GOOS}_${GOARCH}"
+            fi
+            rm -rf "${STAGE_DIR}"
+          done
+
+          (cd dist && sha256sum woqu_* > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/woqu_*.tar.gz
+            dist/woqu_*.zip
+            dist/SHA256SUMS.txt
+
+  docker-publish:
+    name: Build & Push Multi-Arch Docker Image (GHCR)
+    runs-on: ubuntu-latest
+    needs: [build-binaries]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/backbay2-yzg/woqu
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ github.ref_name }}
+            COMMIT=${{ github.sha }}
+            BUILD_TIME=${{ steps.meta.outputs.created }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

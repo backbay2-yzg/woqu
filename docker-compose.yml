@@ -1,21 +1,41 @@
 services:
   woqu:
+    # Option A: Build from local source (default)
     build:
       context: .
       dockerfile: Dockerfile
+    # Option B: Pull prebuilt multi-arch image from GHCR (comment out `build:` above)
+    # image: ghcr.io/backbay2-yzg/woqu:latest
     container_name: woqu
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     ports:
-      - "8080:8080"
+      # Tip: Set WOQU_BIND_ADDR=127.0.0.1 when running behind a local Nginx/Caddy reverse proxy
+      - "${WOQU_BIND_ADDR:-0.0.0.0}:${WOQU_PORT:-8080}:${WOQU_PORT:-8080}"
     volumes:
       - ./data:/app/data
     environment:
-      - WOQU_PORT=8080
+      - WOQU_PORT=${WOQU_PORT:-8080}
       - WOQU_DATA_DIR=/app/data
-      - TZ=Asia/Shanghai
-      # 可选：首次自动设置登录密码
-      # - WOQU_INITIAL_PASSWORD=your-password
-      # 可选：自定义 AES-256 加密主密钥（32位字符或64位hex），不填将自动生成并持久化到 data/.secrets.json
+      - TZ=${TZ:-UTC}
+      # Optional: Auto-initialize workspace password on first startup (>= 8 characters, <= 72 bytes)
+      # - WOQU_INITIAL_PASSWORD=change-me-strong-password
+      # Optional: AES-256-GCM master key (64-char hex or any passphrase via SHA-256); auto-persisted in data/.secrets.json if omitted
       # - WOQU_MASTER_KEY=
-      # 可选：自定义 JWT 签名密钥
+      # Optional: Custom JWT HS256 signing secret; auto-persisted in data/.secrets.json if omitted
       # - WOQU_JWT_SECRET=
+      # Optional: Comma-separated trusted reverse proxy IPs/CIDRs (e.g. 127.0.0.1,172.16.0.0/12)
+      # - WOQU_TRUSTED_PROXIES=
+      # Optional: Comma-separated allowed CORS origins in production (e.g. https://notes.example.com)
+      # - WOQU_ALLOWED_ORIGINS=
+      # Optional: Set to true to allow Web Clipper access to private/loopback IPs (default: false)
+      # - WOQU_ALLOW_PRIVATE_CLIP=false
+    # Uncomment on Linux hosts to reach a local Ollama instance via http://host.docker.internal:11434/v1
+    # extra_hosts:
+    #   - "host.docker.internal:host-gateway"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

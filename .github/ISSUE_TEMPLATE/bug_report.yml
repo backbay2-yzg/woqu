@@ -1,0 +1,73 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in Woqu
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please check existing issues first to avoid duplicates.
+        For **security vulnerabilities**, please follow [SECURITY.md](../../SECURITY.md) instead of filing a public issue.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Bug Description
+      description: A clear and concise description of what happened.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Detailed steps to reproduce the behavior.
+      placeholder: |
+        1. Open ...
+        2. Click on ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: What you expected to happen instead.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: Deployment Method
+      options:
+        - Docker / Docker Compose
+        - Single Binary (Linux)
+        - Single Binary (macOS)
+        - Single Binary (Windows)
+        - Local Dev Mode
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Woqu Version / Commit
+      description: Output of `woqu --version` or `/api/v1/health`, or the git commit SHA.
+      placeholder: v1.0.0
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Browser / OS / Reverse Proxy
+      placeholder: Chrome 131 / Ubuntu 24.04 / Nginx 1.26
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or Screenshots
+      description: Paste relevant backend logs or browser console errors (redact any API keys or secrets!).
+      render: text

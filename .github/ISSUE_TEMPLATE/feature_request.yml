@@ -1,0 +1,47 @@
+name: Feature Request
+description: Suggest a new feature or enhancement for Woqu
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        We love hearing ideas to make Woqu better! Please describe the use case clearly.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Use Case
+      description: What problem are you trying to solve or what workflow would this improve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution
+      description: Describe the behavior, UI, or API you envision.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Block Editor
+        - Multidimensional Database & Formulas
+        - AI / RAG / Agent
+        - Search, Links & Knowledge Graph
+        - Import / Export / Backup
+        - Auth, Security & Deployment
+        - Documentation / i18n
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any workarounds or alternative designs you have considered.
