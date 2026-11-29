@@ -8,7 +8,7 @@ COPY frontend/ ./
 RUN pnpm build
 
 # Stage 2: Build Go Single Binary (Pure Go SQLite, CGO_ENABLED=0)
-FROM --platform=$BUILDPLATFORM golang:1.24-alpine AS backend-builder
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS backend-builder
 WORKDIR /app/backend
 
 ARG TARGETOS=linux
