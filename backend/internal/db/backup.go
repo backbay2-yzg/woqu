@@ -102,13 +102,24 @@ func CreateBackupZip(store *Store, dataDir string, w io.Writer) error {
 	return zw.Close()
 }
 
+func hasWindowsDrivePrefix(p string) bool {
+	if len(p) < 2 || p[1] != ':' {
+		return false
+	}
+	c := p[0]
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
 func safeBackupZipPath(rawName string) (string, error) {
+	if strings.ContainsRune(rawName, '\x00') {
+		return "", errors.New("unsafe zip entry path detected")
+	}
 	slash := strings.ReplaceAll(rawName, "\\", "/")
-	if strings.HasPrefix(slash, "/") {
+	if strings.HasPrefix(slash, "/") || hasWindowsDrivePrefix(slash) {
 		return "", errors.New("unsafe zip entry path detected")
 	}
 	cleaned := path.Clean(slash)
-	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.Contains(cleaned, "/../") {
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.Contains(cleaned, "/../") || hasWindowsDrivePrefix(cleaned) {
 		return "", errors.New("unsafe zip entry path detected")
 	}
 	local := filepath.FromSlash(cleaned)

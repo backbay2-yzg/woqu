@@ -206,24 +206,41 @@ func (s *AssetService) SaveUpload(filename, _ string, pageID *string, r io.Reade
 	}, nil
 }
 
+func hasWindowsDrivePrefix(p string) bool {
+	if len(p) < 2 || p[1] != ':' {
+		return false
+	}
+	c := p[0]
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
 // NormalizeRelPath returns a clean slash-separated relative upload path inside UploadsDir.
 func (s *AssetService) NormalizeRelPath(relPath string) (string, error) {
-	normalized := strings.TrimPrefix(strings.ReplaceAll(relPath, "\\", "/"), "/")
-	cleaned := filepath.Clean(filepath.FromSlash(normalized))
-	if cleaned == "" || cleaned == "." || !filepath.IsLocal(cleaned) {
+	if strings.ContainsRune(relPath, '\x00') {
 		return "", fmt.Errorf("invalid asset path")
 	}
-	return filepath.ToSlash(cleaned), nil
+	normalized := strings.TrimPrefix(strings.ReplaceAll(relPath, "\\", "/"), "/")
+	if normalized == "" || strings.HasPrefix(normalized, "/") || hasWindowsDrivePrefix(normalized) {
+		return "", fmt.Errorf("invalid asset path")
+	}
+	cleaned := filepath.Clean(filepath.FromSlash(normalized))
+	if cleaned == "" || cleaned == "." || !filepath.IsLocal(cleaned) || hasWindowsDrivePrefix(cleaned) {
+		return "", fmt.Errorf("invalid asset path")
+	}
+	slashCleaned := filepath.ToSlash(cleaned)
+	if slashCleaned == "." || slashCleaned == ".." || strings.HasPrefix(slashCleaned, "../") || strings.HasPrefix(slashCleaned, "/") {
+		return "", fmt.Errorf("invalid asset path")
+	}
+	return slashCleaned, nil
 }
 
 // ResolvePath safely resolves a requested /uploads/<relPath> to an on-disk path inside cfg.UploadsDir.
 func (s *AssetService) ResolvePath(relPath string) (string, error) {
-	normalized := strings.TrimPrefix(strings.ReplaceAll(relPath, "\\", "/"), "/")
-	cleaned := filepath.Clean(filepath.FromSlash(normalized))
-	if cleaned == "" || cleaned == "." || !filepath.IsLocal(cleaned) {
-		return "", fmt.Errorf("invalid asset path")
+	cleanRel, err := s.NormalizeRelPath(relPath)
+	if err != nil {
+		return "", err
 	}
-	full := filepath.Join(s.cfg.UploadsDir, cleaned)
+	full := filepath.Join(s.cfg.UploadsDir, filepath.FromSlash(cleanRel))
 	absBase, err := filepath.Abs(s.cfg.UploadsDir)
 	if err != nil {
 		return "", err

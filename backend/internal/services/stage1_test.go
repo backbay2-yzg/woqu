@@ -316,7 +316,17 @@ func TestSecurityHardeningClipperShareAssetsAndAuthSettings(t *testing.T) {
 	}
 
 	// 4. AssetService traversal and filename sanitization
-	for _, badRel := range []string{"../.secrets.json", `..\..\woqu.db`, "//etc/passwd", `C:\Windows\win.ini`, "."} {
+	for _, badRel := range []string{
+		"../.secrets.json",
+		`..\..\woqu.db`,
+		"//etc/passwd",
+		`C:\Windows\win.ini`,
+		"/C:/Windows/win.ini",
+		"c:relative.txt",
+		`\\server\share\secret.txt`,
+		"2026/01/bad\x00.png",
+		".",
+	} {
 		if _, err := assetSvc.ResolvePath(badRel); err == nil {
 			t.Fatalf("expected ResolvePath to reject %q", badRel)
 		}
