@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"syscall"
@@ -49,6 +50,7 @@ func (s *ClipperService) ClipURL(ctx context.Context, rawURL string, parentID *s
 	}
 
 	client := s.buildSafeHTTPClient()
+	defer client.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
 		return nil, err
@@ -120,26 +122,53 @@ func (s *ClipperService) ClipURL(ctx context.Context, rawURL string, parentID *s
 	return res, nil
 }
 
+var blockedSSRFPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network"
+	netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 CGNAT
+	netip.MustParsePrefix("192.0.0.0/24"),    // IETF protocol assignments
+	netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1
+	netip.MustParsePrefix("198.18.0.0/15"),   // Benchmarking
+	netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2
+	netip.MustParsePrefix("203.0.113.0/24"),  // TEST-NET-3
+	netip.MustParsePrefix("240.0.0.0/4"),     // Reserved / Broadcast
+	netip.MustParsePrefix("::/96"),           // Deprecated IPv4-compatible IPv6
+	netip.MustParsePrefix("64:ff9b::/96"),    // NAT64 well-known
+	netip.MustParsePrefix("64:ff9b:1::/48"),  // NAT64 local-use
+	netip.MustParsePrefix("100::/64"),        // Discard-Only
+	netip.MustParsePrefix("2001::/32"),       // Teredo
+	netip.MustParsePrefix("2001:2::/48"),     // Benchmarking
+	netip.MustParsePrefix("2001:db8::/32"),   // Documentation
+	netip.MustParsePrefix("2002::/16"),       // 6to4
+	netip.MustParsePrefix("fec0::/10"),       // Deprecated site-local
+}
+
 func (s *ClipperService) validateHostSSRF(ctx context.Context, host string) error {
 	if s.cfg.AllowPrivateClip {
 		return nil
 	}
-	lower := strings.ToLower(host)
-	if lower == "localhost" || strings.HasSuffix(lower, ".local") || strings.HasSuffix(lower, ".internal") {
+	trimmed := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if trimmed == "" || strings.Contains(trimmed, "%") {
+		return errors.New("安全拦截：不允许剪藏无效或带作用域的主机地址")
+	}
+	if trimmed == "localhost" ||
+		strings.HasSuffix(trimmed, ".localhost") ||
+		strings.HasSuffix(trimmed, ".local") ||
+		strings.HasSuffix(trimmed, ".internal") ||
+		strings.HasSuffix(trimmed, ".localdomain") {
 		return errors.New("安全拦截：不允许剪藏本地或内网地址")
 	}
-	if ip := net.ParseIP(host); ip != nil {
-		if !isPublicIP(ip) {
+	if addr, err := netip.ParseAddr(trimmed); err == nil {
+		if !isPublicAddr(addr) {
 			return errors.New("安全拦截：不允许剪藏私有/回环 IP 地址")
 		}
 		return nil
 	}
-	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", trimmed)
 	if err != nil || len(ips) == 0 {
 		return errors.New("域名解析失败")
 	}
-	for _, ip := range ips {
-		if !isPublicIP(ip) {
+	for _, addr := range ips {
+		if !isPublicAddr(addr) {
 			return errors.New("安全拦截：目标域名解析到内网或保留 IP")
 		}
 	}
@@ -157,8 +186,8 @@ func (s *ClipperService) buildSafeHTTPClient() *http.Client {
 			if err != nil {
 				return err
 			}
-			ip := net.ParseIP(host)
-			if ip == nil || !isPublicIP(ip) {
+			addr, err := netip.ParseAddr(host)
+			if err != nil || !isPublicAddr(addr) {
 				return errors.New("blocked non-public IP connection")
 			}
 			return nil
@@ -174,7 +203,7 @@ func (s *ClipperService) buildSafeHTTPClient() *http.Client {
 			if len(via) >= 5 {
 				return errors.New("too many redirects")
 			}
-			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+			if (req.URL.Scheme != "http" && req.URL.Scheme != "https") || req.URL.Host == "" {
 				return errors.New("invalid redirect scheme")
 			}
 			return s.validateHostSSRF(req.Context(), req.URL.Hostname())
@@ -182,12 +211,24 @@ func (s *ClipperService) buildSafeHTTPClient() *http.Client {
 	}
 }
 
-func isPublicIP(ip net.IP) bool {
-	if ip == nil {
+func isPublicAddr(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
 		return false
 	}
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+	addr = addr.Unmap()
+	if addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsInterfaceLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() {
 		return false
+	}
+	for _, prefix := range blockedSSRFPrefixes {
+		if prefix.Contains(addr) {
+			return false
+		}
 	}
 	return true
 }
@@ -457,19 +498,19 @@ func getHTMLAttr(n *html.Node, key string) string {
 
 func resolveAttrURL(n *html.Node, key string, baseURL *url.URL) string {
 	val := strings.TrimSpace(getHTMLAttr(n, key))
-	if val == "" || strings.HasPrefix(val, "javascript:") || strings.HasPrefix(val, "data:") {
+	if val == "" {
 		return ""
-	}
-	if baseURL == nil {
-		return val
 	}
 	ref, err := url.Parse(val)
 	if err != nil {
 		return ""
 	}
-	resolved := baseURL.ResolveReference(ref)
-	if resolved.Scheme != "http" && resolved.Scheme != "https" {
+	if baseURL != nil {
+		ref = baseURL.ResolveReference(ref)
+	}
+	scheme := strings.ToLower(ref.Scheme)
+	if scheme != "http" && scheme != "https" {
 		return ""
 	}
-	return resolved.String()
+	return ref.String()
 }

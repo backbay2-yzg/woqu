@@ -1,6 +1,18 @@
 package db
 
-import "database/sql"
+import (
+	"database/sql"
+	"fmt"
+)
+
+// LatestSchemaVersion is the current SQLite PRAGMA user_version schema level.
+const LatestSchemaVersion = 1
+
+type schemaMigration struct {
+	version    int
+	name       string
+	statements []string
+}
 
 var schemaStatements = []string{
 	`CREATE TABLE IF NOT EXISTS app_settings (
@@ -182,12 +194,55 @@ var schemaStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_assets_page ON assets(page_id);`,
 }
 
-// RunMigrations initializes all tables and FTS5 virtual tables idempotently.
+var migrations = []schemaMigration{
+	{
+		version:    1,
+		name:       "v1_0_initial_schema",
+		statements: schemaStatements,
+	},
+}
+
+// SchemaVersion returns the current SQLite PRAGMA user_version of conn.
+func SchemaVersion(conn *sql.DB) (int, error) {
+	var ver int
+	if err := conn.QueryRow(`PRAGMA user_version;`).Scan(&ver); err != nil {
+		return 0, err
+	}
+	return ver, nil
+}
+
+// RunMigrations applies pending versioned SQLite migrations idempotently and tracks PRAGMA user_version.
 func RunMigrations(conn *sql.DB) error {
-	for _, stmt := range schemaStatements {
-		if _, err := conn.Exec(stmt); err != nil {
-			return err
+	currentVersion, err := SchemaVersion(conn)
+	if err != nil {
+		return fmt.Errorf("failed to read schema user_version: %w", err)
+	}
+	if currentVersion > LatestSchemaVersion {
+		return fmt.Errorf("database schema version %d is newer than supported version %d", currentVersion, LatestSchemaVersion)
+	}
+
+	for _, m := range migrations {
+		if m.version <= currentVersion {
+			continue
 		}
+		tx, err := conn.Begin()
+		if err != nil {
+			return fmt.Errorf("migration v%d (%s) begin failed: %w", m.version, m.name, err)
+		}
+		for _, stmt := range m.statements {
+			if _, err := tx.Exec(stmt); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("migration v%d (%s) failed: %w", m.version, m.name, err)
+			}
+		}
+		if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d;", m.version)); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("migration v%d (%s) set user_version failed: %w", m.version, m.name, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("migration v%d (%s) commit failed: %w", m.version, m.name, err)
+		}
+		currentVersion = m.version
 	}
 	return nil
 }

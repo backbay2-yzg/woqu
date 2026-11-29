@@ -2,10 +2,12 @@ package services
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -14,6 +16,8 @@ import (
 	"woqu/backend/internal/models"
 )
 
+const utcNanoLayout = "2006-01-02T15:04:05.000000000Z"
+
 type AIAgentService struct {
 	store      *db.Store
 	aiSvc      *AIService
@@ -21,6 +25,7 @@ type AIAgentService struct {
 	pageSvc    *PageService
 	dbSvc      *DatabaseService
 	versionSvc *VersionService
+	actionMu   sync.Mutex
 }
 
 func NewAIAgentService(
@@ -52,7 +57,7 @@ func (s *AIAgentService) ListConversations() ([]models.AIConversation, error) {
 	var list []models.AIConversation
 	for rows.Next() {
 		var c models.AIConversation
-		var targetID sqlNullString
+		var targetID sql.NullString
 		if err := rows.Scan(&c.ID, &c.Title, &c.ScopeType, &targetID, &c.CreatedAt, &c.UpdatedAt); err != nil {
 			return nil, err
 		}
@@ -67,28 +72,6 @@ func (s *AIAgentService) ListConversations() ([]models.AIConversation, error) {
 	return list, nil
 }
 
-type sqlNullString struct {
-	String string
-	Valid  bool
-}
-
-func (n *sqlNullString) Scan(value any) error {
-	if value == nil {
-		n.String, n.Valid = "", false
-		return nil
-	}
-	n.Valid = true
-	switch v := value.(type) {
-	case string:
-		n.String = v
-	case []byte:
-		n.String = string(v)
-	default:
-		n.String = fmt.Sprint(v)
-	}
-	return nil
-}
-
 func (s *AIAgentService) CreateConversation(title, scopeType string, scopeTargetID *string) (*models.AIConversation, error) {
 	if strings.TrimSpace(title) == "" {
 		title = "新对话"
@@ -97,7 +80,7 @@ func (s *AIAgentService) CreateConversation(title, scopeType string, scopeTarget
 		scopeType = "all"
 	}
 	id := uuid.NewString()
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := time.Now().UTC().Format(utcNanoLayout)
 	_, err := s.store.DB().Exec(`
 		INSERT INTO ai_conversations (id, title, scope_type, scope_target_id, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?)`,
@@ -123,7 +106,7 @@ func (s *AIAgentService) DeleteConversation(id string) error {
 func (s *AIAgentService) ListMessages(convID string) ([]models.AIMessage, error) {
 	rows, err := s.store.DB().Query(`
 		SELECT id, conversation_id, role, content, citations_json, pending_actions_json, action_status, created_at
-		FROM ai_messages WHERE conversation_id = ? ORDER BY created_at ASC`, convID)
+		FROM ai_messages WHERE conversation_id = ? ORDER BY rowid ASC`, convID)
 	if err != nil {
 		return nil, err
 	}
@@ -152,6 +135,14 @@ func (s *AIAgentService) ListMessages(convID string) ([]models.AIMessage, error)
 	return list, nil
 }
 
+func nullableStrPtr(s string) *string {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return nil
+	}
+	return &trimmed
+}
+
 // SendMessageStream runs RAG hybrid retrieval + multi-round read-tool / confirmation-gated write-tool Agent execution.
 func (s *AIAgentService) SendMessageStream(
 	ctx context.Context,
@@ -165,9 +156,22 @@ func (s *AIAgentService) SendMessageStream(
 		scopeType = "all"
 	}
 
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	var curTitle string
+	if err := s.store.DB().QueryRow(`SELECT title FROM ai_conversations WHERE id = ?`, convID).Scan(&curTitle); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, errors.New("对话不存在")
+		}
+		return nil, err
+	}
+
+	rp, resolvedModel, err := s.aiSvc.resolveTarget("chat", providerID, model)
+	if err != nil {
+		return nil, err
+	}
+
+	now := time.Now().UTC().Format(utcNanoLayout)
 	userMsgID := uuid.NewString()
-	_, err := s.store.DB().Exec(`
+	_, err = s.store.DB().Exec(`
 		INSERT INTO ai_messages (id, conversation_id, role, content, citations_json, pending_actions_json, action_status, created_at)
 		VALUES (?, ?, 'user', ?, '[]', '[]', 'none', ?)`,
 		userMsgID, convID, userText, now)
@@ -175,31 +179,47 @@ func (s *AIAgentService) SendMessageStream(
 		return nil, err
 	}
 
+	scopeTargetPtr := nullableStrPtr(scopeTargetID)
 	// Update conversation title on first prompt if generic
-	var curTitle string
-	_ = s.store.DB().QueryRow(`SELECT title FROM ai_conversations WHERE id = ?`, convID).Scan(&curTitle)
 	if curTitle == "新对话" {
 		newTitle := truncateRunes(userText, 24)
 		_, _ = s.store.DB().Exec(`UPDATE ai_conversations SET title = ?, scope_type = ?, scope_target_id = ?, updated_at = ? WHERE id = ?`,
-			newTitle, scopeType, scopeTargetID, now, convID)
+			newTitle, scopeType, scopeTargetPtr, now, convID)
 	} else {
 		_, _ = s.store.DB().Exec(`UPDATE ai_conversations SET scope_type = ?, scope_target_id = ?, updated_at = ? WHERE id = ?`,
-			scopeType, scopeTargetID, now, convID)
+			scopeType, scopeTargetPtr, now, convID)
 	}
 
 	// 1. RAG Hybrid Search
+	_ = emit("tool_status", map[string]string{
+		"tool":   "rag",
+		"status": "running",
+		"label":  "检索知识库",
+	})
 	citations, _ := s.searchSvc.SearchChunks(ctx, userText, scopeType, scopeTargetID, 6)
 	if citations == nil {
 		citations = []models.Citation{}
 	}
+
+	var curPage *models.Page
+	if strings.TrimSpace(scopeTargetID) != "" {
+		if p, err := s.pageSvc.GetPage(scopeTargetID); err == nil && !p.IsTrashed {
+			curPage = p
+		}
+	}
+	if curPage != nil && len(citations) == 0 && scopeType != "current_page" {
+		citations = append(citations, models.Citation{
+			Index:     1,
+			PageID:    curPage.ID,
+			PageTitle: curPage.Title,
+			PageIcon:  curPage.Icon,
+			Snippet:   truncateRunes(curPage.PlainText, 260),
+			Score:     1.0,
+		})
+	}
 	_ = emit("citations", citations)
 
 	// 2. Build conversation history + RAG system context
-	rp, resolvedModel, err := s.aiSvc.resolveTarget("chat", providerID, model)
-	if err != nil {
-		return nil, err
-	}
-
 	var ragCtx strings.Builder
 	ragCtx.WriteString("你是「我趣文档 Woqu」内置的 AI 知识库与写作 Agent 助手。\n")
 	ragCtx.WriteString("回答时优先参考以下知识库检索片段，并在正文对应处用 [1]、[2] 标注引用来源：\n")
@@ -211,7 +231,23 @@ func (s *AIAgentService) SendMessageStream(
 				c.Index, c.PageID, c.PageTitle, c.HeadingPath, c.Snippet))
 		}
 	}
-	if scopeTargetID != "" && scopeType == "current_page" {
+	if curPage != nil {
+		ragCtx.WriteString(fmt.Sprintf("\n用户当前正在查看的页面：ID=%s，标题=《%s》。\n", curPage.ID, curPage.Title))
+		if strings.TrimSpace(curPage.PlainText) != "" {
+			inCitations := false
+			for _, c := range citations {
+				if c.PageID == curPage.ID {
+					inCitations = true
+					break
+				}
+			}
+			if !inCitations {
+				ragCtx.WriteString("\n【当前正在查看的页面正文摘录】\n")
+				ragCtx.WriteString(truncateRunes(curPage.PlainText, 3000))
+				ragCtx.WriteString("\n")
+			}
+		}
+	} else if scopeTargetID != "" && scopeType == "current_page" {
 		ragCtx.WriteString(fmt.Sprintf("\n用户当前正聚焦页面 ID: %s。\n", scopeTargetID))
 	}
 	ragCtx.WriteString("\n规则：\n1. 查询信息可直接调用只读工具（search_knowledge_base, get_page_content, list_pages, query_database）。\n2. 如需新建页面、修改页面或写入多维数据库，请直接调用对应写工具（create_page, update_page_content, append_blocks_to_page, create_database_row, update_database_row），系统会自动生成卡片让用户确认后再落库。\n3. 绝不编造不存在的页面 ID 或数据库内容。")
@@ -222,7 +258,13 @@ func (s *AIAgentService) SendMessageStream(
 	if len(history) > 12 {
 		startIdx = len(history) - 12
 	}
+	for startIdx < len(history) && history[startIdx].Role != "user" {
+		startIdx++
+	}
 	for _, h := range history[startIdx:] {
+		if strings.TrimSpace(h.Content) == "" {
+			continue
+		}
 		llmMsgs = append(llmMsgs, LLMMessage{Role: h.Role, Content: h.Content})
 	}
 
@@ -232,10 +274,25 @@ func (s *AIAgentService) SendMessageStream(
 
 	const maxRounds = 5
 	for round := 0; round < maxRounds; round++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if round > 0 && assistantText.Len() > 0 {
 			assistantText.WriteString("\n")
-			_ = emit("delta", map[string]string{"text": "\n"})
+			if err := emit("delta", map[string]string{"text": "\n"}); err != nil {
+				return nil, err
+			}
 		}
+
+		statusLabel := "思考并组织回复"
+		if round > 0 {
+			statusLabel = "汇总工具结果并生成回复"
+		}
+		_ = emit("tool_status", map[string]string{
+			"tool":   "llm",
+			"status": "running",
+			"label":  statusLabel,
+		})
 
 		resp, err := s.aiSvc.callChat(ctx, rp, resolvedModel, llmMsgs, tools, func(delta string) error {
 			assistantText.WriteString(delta)
@@ -256,7 +313,18 @@ func (s *AIAgentService) SendMessageStream(
 		})
 
 		hasReadCall := false
+		hasValidationErr := false
 		for _, tc := range resp.ToolCalls {
+			if valErr := validateAgentToolCall(tc); valErr != nil {
+				hasValidationErr = true
+				llmMsgs = append(llmMsgs, LLMMessage{
+					Role:       "tool",
+					ToolCallID: tc.ID,
+					Content:    "工具调用校验失败: " + valErr.Error() + "。请修正工具名称或参数后重试。",
+				})
+				continue
+			}
+
 			if isReadAgentTool(tc.Name) {
 				hasReadCall = true
 				_ = emit("tool_status", map[string]string{
@@ -270,7 +338,7 @@ func (s *AIAgentService) SendMessageStream(
 					ToolCallID: tc.ID,
 					Content:    out,
 				})
-			} else {
+			} else if isWriteAgentTool(tc.Name) {
 				pa := s.buildPendingAction(tc)
 				pendingActions = append(pendingActions, pa)
 				llmMsgs = append(llmMsgs, LLMMessage{
@@ -281,13 +349,40 @@ func (s *AIAgentService) SendMessageStream(
 			}
 		}
 
-		if !hasReadCall && len(pendingActions) > 0 {
+		if !hasReadCall && !hasValidationErr && len(pendingActions) > 0 {
 			if strings.TrimSpace(assistantText.String()) == "" {
 				msg := "我已为你生成以下变更建议，请核对内容后点击「确认执行」："
 				assistantText.WriteString(msg)
-				_ = emit("delta", map[string]string{"text": msg})
+				if err := emit("delta", map[string]string{"text": msg}); err != nil {
+					return nil, err
+				}
 			}
 			break
+		}
+
+		// Loop guard: if we hit maxRounds while still processing read/validation turns with no final text,
+		// run one final tool-free synthesis turn so the user gets a coherent summary instead of dying mid-loop.
+		if round == maxRounds-1 && (hasReadCall || hasValidationErr) && len(pendingActions) == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if assistantText.Len() > 0 {
+				assistantText.WriteString("\n")
+				if err := emit("delta", map[string]string{"text": "\n"}); err != nil {
+					return nil, err
+				}
+			}
+			_ = emit("tool_status", map[string]string{
+				"tool":   "llm",
+				"status": "running",
+				"label":  "汇总工具结果并生成回复",
+			})
+			if _, err := s.aiSvc.callChat(ctx, rp, resolvedModel, llmMsgs, nil, func(delta string) error {
+				assistantText.WriteString(delta)
+				return emit("delta", map[string]string{"text": delta})
+			}); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -303,8 +398,11 @@ func (s *AIAgentService) SendMessageStream(
 	citBytes, _ := json.Marshal(citations)
 	actBytes, _ := json.Marshal(pendingActions)
 	msgID := uuid.NewString()
-	createdAt := time.Now().UTC().Format(time.RFC3339Nano)
+	createdAt := time.Now().UTC().Format(utcNanoLayout)
 	finalText := strings.TrimSpace(assistantText.String())
+	if finalText == "" && len(pendingActions) == 0 {
+		return nil, errors.New("模型未返回有效回复，请检查所选模型配置或重试")
+	}
 
 	_, err = s.store.DB().Exec(`
 		INSERT INTO ai_messages (id, conversation_id, role, content, citations_json, pending_actions_json, action_status, created_at)
@@ -329,6 +427,9 @@ func (s *AIAgentService) SendMessageStream(
 }
 
 func (s *AIAgentService) ConfirmAction(convID, msgID, actionID string) (*models.AIMessage, *models.PendingAction, error) {
+	s.actionMu.Lock()
+	defer s.actionMu.Unlock()
+
 	msg, err := s.getMessage(convID, msgID)
 	if err != nil {
 		return nil, nil, err
@@ -347,6 +448,13 @@ func (s *AIAgentService) ConfirmAction(convID, msgID, actionID string) (*models.
 	act := &msg.PendingActions[targetIdx]
 	if act.Status != "pending" {
 		return nil, nil, fmt.Errorf("该操作已处理 (状态: %s)", act.Status)
+	}
+	if !isWriteAgentTool(act.ToolName) {
+		act.Status = "failed"
+		act.ResultNote = "不支持的写操作工具: " + act.ToolName
+		msg.ActionStatus = computeAggregateActionStatus(msg.PendingActions)
+		_ = s.saveMessageActions(msg)
+		return msg, act, errors.New(act.ResultNote)
 	}
 
 	resultID, resultNote, execErr := s.executeWriteAction(act)
@@ -370,6 +478,9 @@ func (s *AIAgentService) ConfirmAction(convID, msgID, actionID string) (*models.
 }
 
 func (s *AIAgentService) RejectAction(convID, msgID, actionID string) (*models.AIMessage, error) {
+	s.actionMu.Lock()
+	defer s.actionMu.Unlock()
+
 	msg, err := s.getMessage(convID, msgID)
 	if err != nil {
 		return nil, err
@@ -512,10 +623,14 @@ func (s *AIAgentService) executeReadTool(ctx context.Context, tc LLMToolCall) st
 }
 
 func (s *AIAgentService) buildPendingAction(tc LLMToolCall) models.PendingAction {
+	argsCopy := make(map[string]any, len(tc.Arguments)+1)
+	for k, v := range tc.Arguments {
+		argsCopy[k] = v
+	}
 	pa := models.PendingAction{
 		ID:       uuid.NewString(),
 		ToolName: tc.Name,
-		Args:     tc.Arguments,
+		Args:     argsCopy,
 		Status:   "pending",
 	}
 
@@ -529,11 +644,12 @@ func (s *AIAgentService) buildPendingAction(tc LLMToolCall) models.PendingAction
 		newTitle, _ := tc.Arguments["new_title"].(string)
 		if p, err := s.pageSvc.GetPage(pid); err == nil {
 			pa.TargetTitle = p.Title
+			pa.Args["_base_updated_at"] = p.UpdatedAt
 		} else {
 			pa.TargetTitle = pid
 		}
-		if newTitle != "" {
-			pa.Description = fmt.Sprintf("修改页面《%s》（并重命名为《%s》）", pa.TargetTitle, newTitle)
+		if strings.TrimSpace(newTitle) != "" {
+			pa.Description = fmt.Sprintf("修改页面《%s》（并重命名为《%s》）", pa.TargetTitle, strings.TrimSpace(newTitle))
 		} else {
 			pa.Description = fmt.Sprintf("改写页面《%s》正文内容", pa.TargetTitle)
 		}
@@ -557,39 +673,103 @@ func (s *AIAgentService) buildPendingAction(tc LLMToolCall) models.PendingAction
 	case "update_database_row":
 		dbID, _ := tc.Arguments["database_id"].(string)
 		rowID, _ := tc.Arguments["row_id"].(string)
+		dbTitle := dbID
+		if d, err := s.dbSvc.GetDatabase(dbID); err == nil {
+			dbTitle = d.Title
+		}
 		rowTitle := rowID
 		if p, err := s.pageSvc.GetPage(rowID); err == nil {
 			rowTitle = p.Title
 		}
 		pa.TargetTitle = rowTitle
-		pa.Description = fmt.Sprintf("更新数据库(%s)记录「%s」字段", dbID, rowTitle)
+		pa.Description = fmt.Sprintf("更新数据库《%s》记录「%s」字段", dbTitle, rowTitle)
 	default:
 		pa.Description = "执行写操作: " + tc.Name
 	}
 	return pa
 }
 
+func normalizeAgentDatabaseProps(schema []models.PropertySchema, rawProps map[string]any) map[string]any {
+	if len(rawProps) == 0 {
+		return map[string]any{}
+	}
+	byID := make(map[string]models.PropertySchema, len(schema))
+	byName := make(map[string]models.PropertySchema, len(schema))
+	for _, prop := range schema {
+		byID[prop.ID] = prop
+		if prop.Name != "" {
+			byName[prop.Name] = prop
+		}
+	}
+	isComputedProp := func(t string) bool {
+		switch t {
+		case "formula", "rollup", "created_time", "updated_time":
+			return true
+		}
+		return false
+	}
+
+	out := make(map[string]any, len(rawProps))
+	for k, v := range rawProps {
+		if p, ok := byID[k]; ok {
+			if !isComputedProp(p.Type) {
+				out[p.ID] = v
+			}
+			continue
+		}
+		if p, ok := byName[k]; ok {
+			if !isComputedProp(p.Type) {
+				out[p.ID] = v
+			}
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
+func extractAgentTags(raw any) []string {
+	var tags []string
+	switch v := raw.(type) {
+	case []any:
+		for _, t := range v {
+			if ts, ok := t.(string); ok && strings.TrimSpace(ts) != "" {
+				tags = append(tags, strings.TrimSpace(ts))
+			}
+		}
+	case []string:
+		for _, ts := range v {
+			if strings.TrimSpace(ts) != "" {
+				tags = append(tags, strings.TrimSpace(ts))
+			}
+		}
+	}
+	return tags
+}
+
 func (s *AIAgentService) executeWriteAction(act *models.PendingAction) (string, string, error) {
 	switch act.ToolName {
 	case "create_page":
 		title, _ := act.Args["title"].(string)
+		title = strings.TrimSpace(title)
+		if title == "" {
+			return "", "", errors.New("missing page title")
+		}
 		md, _ := act.Args["markdown_content"].(string)
 		icon, _ := act.Args["icon"].(string)
-		if icon == "" {
+		if strings.TrimSpace(icon) == "" {
 			icon = "📝"
 		}
 		var parentPtr *string
 		if pid, ok := act.Args["parent_id"].(string); ok && strings.TrimSpace(pid) != "" {
-			parentPtr = &pid
-		}
-		var tags []string
-		if rawTags, ok := act.Args["tags"].([]any); ok {
-			for _, t := range rawTags {
-				if ts, ok := t.(string); ok {
-					tags = append(tags, ts)
-				}
+			trimmed := strings.TrimSpace(pid)
+			parent, err := s.pageSvc.GetPage(trimmed)
+			if err != nil || parent.IsTrashed {
+				return "", "", errors.New("指定的父页面不存在或已在回收站中")
 			}
+			parentPtr = &trimmed
 		}
+		tags := extractAgentTags(act.Args["tags"])
 		doc := MarkdownToTipTap(md)
 		p, err := s.pageSvc.CreatePage(CreatePageInput{
 			ParentID:    parentPtr,
@@ -605,12 +785,29 @@ func (s *AIAgentService) executeWriteAction(act *models.PendingAction) (string, 
 
 	case "update_page_content":
 		pid, _ := act.Args["page_id"].(string)
+		pid = strings.TrimSpace(pid)
 		md, _ := act.Args["markdown_content"].(string)
 		if pid == "" {
 			return "", "", errors.New("missing page_id")
 		}
+		if strings.TrimSpace(md) == "" {
+			return "", "", errors.New("missing markdown_content")
+		}
+		existing, err := s.pageSvc.GetPage(pid)
+		if err != nil {
+			return "", "", err
+		}
+		if existing.IsTrashed {
+			return "", "", errors.New("目标页面已在回收站中，请先恢复后再修改")
+		}
+		baseUpdatedAt, _ := act.Args["_base_updated_at"].(string)
+		concurrentModified := strings.TrimSpace(baseUpdatedAt) != "" && existing.UpdatedAt != strings.TrimSpace(baseUpdatedAt)
 		// Mandatory pre_ai snapshot before mutating page!
-		if _, err := s.versionSvc.SaveSnapshot(pid, "pre_ai", "AI Agent 改写前自动备份"); err != nil {
+		snapNote := "AI Agent 改写前自动备份"
+		if concurrentModified {
+			snapNote = "AI Agent 改写前自动备份（检测到页面在确认前曾被并发编辑）"
+		}
+		if _, err := s.versionSvc.SaveSnapshot(pid, "pre_ai", snapNote); err != nil {
 			return "", "", fmt.Errorf("保存 AI 修改前快照失败: %w", err)
 		}
 		doc := MarkdownToTipTap(md)
@@ -619,26 +816,47 @@ func (s *AIAgentService) executeWriteAction(act *models.PendingAction) (string, 
 			VersionNote: "AI Agent 更新内容",
 		}
 		if newTitle, ok := act.Args["new_title"].(string); ok && strings.TrimSpace(newTitle) != "" {
-			in.Title = &newTitle
+			trimmed := strings.TrimSpace(newTitle)
+			in.Title = &trimmed
 		}
 		p, err := s.pageSvc.UpdatePage(pid, in)
 		if err != nil {
 			return "", "", err
 		}
-		return p.ID, "已保存历史快照并更新页面《" + p.Title + "》", nil
+		note := "已保存历史快照并更新页面《" + p.Title + "》"
+		if concurrentModified {
+			note += "（注意：检测到页面在确认前已被其他编辑更新，原内容已完整保存至 pre_ai 历史快照，可随时恢复）"
+		}
+		return p.ID, note, nil
 
 	case "append_blocks_to_page":
 		pid, _ := act.Args["page_id"].(string)
+		pid = strings.TrimSpace(pid)
 		md, _ := act.Args["markdown_content"].(string)
+		if pid == "" {
+			return "", "", errors.New("missing page_id")
+		}
+		if strings.TrimSpace(md) == "" {
+			return "", "", errors.New("missing markdown_content")
+		}
 		existing, err := s.pageSvc.GetPage(pid)
 		if err != nil {
 			return "", "", err
 		}
+		if existing.IsTrashed {
+			return "", "", errors.New("目标页面已在回收站中，请先恢复后再追加内容")
+		}
+		curDoc, err := ParseTipTapDoc(existing.ContentJSON)
+		if err != nil {
+			return "", "", fmt.Errorf("解析原页面结构失败: %w", err)
+		}
+		addDoc, err := ParseTipTapDoc(MarkdownToTipTap(md))
+		if err != nil {
+			return "", "", fmt.Errorf("解析追加内容失败: %w", err)
+		}
 		if _, err := s.versionSvc.SaveSnapshot(pid, "pre_ai", "AI Agent 追加内容前自动备份"); err != nil {
 			return "", "", fmt.Errorf("保存 AI 修改前快照失败: %w", err)
 		}
-		curDoc, _ := ParseTipTapDoc(existing.ContentJSON)
-		addDoc, _ := ParseTipTapDoc(MarkdownToTipTap(md))
 		curDoc.Content = append(curDoc.Content, addDoc.Content...)
 		mergedBytes, _ := json.Marshal(curDoc)
 		raw := json.RawMessage(mergedBytes)
@@ -653,8 +871,18 @@ func (s *AIAgentService) executeWriteAction(act *models.PendingAction) (string, 
 
 	case "create_database_row":
 		dbID, _ := act.Args["database_id"].(string)
+		dbID = strings.TrimSpace(dbID)
 		title, _ := act.Args["title"].(string)
-		props, _ := act.Args["properties"].(map[string]any)
+		title = strings.TrimSpace(title)
+		if dbID == "" || title == "" {
+			return "", "", errors.New("missing database_id or title")
+		}
+		dbMeta, err := s.dbSvc.GetDatabase(dbID)
+		if err != nil {
+			return "", "", err
+		}
+		rawProps, _ := act.Args["properties"].(map[string]any)
+		props := normalizeAgentDatabaseProps(dbMeta.Schema, rawProps)
 		row, err := s.dbSvc.CreateRow(dbID, title, props)
 		if err != nil {
 			return "", "", err
@@ -663,18 +891,36 @@ func (s *AIAgentService) executeWriteAction(act *models.PendingAction) (string, 
 
 	case "update_database_row":
 		dbID, _ := act.Args["database_id"].(string)
+		dbID = strings.TrimSpace(dbID)
 		rowID, _ := act.Args["row_id"].(string)
+		rowID = strings.TrimSpace(rowID)
+		if dbID == "" || rowID == "" {
+			return "", "", errors.New("missing database_id or row_id")
+		}
+		dbMeta, err := s.dbSvc.GetDatabase(dbID)
+		if err != nil {
+			return "", "", err
+		}
+		existing, err := s.pageSvc.GetPage(rowID)
+		if err != nil {
+			return "", "", err
+		}
+		if existing.IsTrashed {
+			return "", "", errors.New("目标记录已在回收站中")
+		}
+		if existing.DatabaseID == nil || *existing.DatabaseID != dbID {
+			return "", "", errors.New("row does not belong to this database")
+		}
 		if _, err := s.versionSvc.SaveSnapshot(rowID, "pre_ai", "AI Agent 修改数据库记录前自动备份"); err != nil {
 			return "", "", fmt.Errorf("保存 AI 修改前快照失败: %w", err)
 		}
 		var titlePtr *string
 		if t, ok := act.Args["title"].(string); ok && strings.TrimSpace(t) != "" {
-			titlePtr = &t
+			trimmed := strings.TrimSpace(t)
+			titlePtr = &trimmed
 		}
-		props, _ := act.Args["properties"].(map[string]any)
-		if props == nil {
-			props = map[string]any{}
-		}
+		rawProps, _ := act.Args["properties"].(map[string]any)
+		props := normalizeAgentDatabaseProps(dbMeta.Schema, rawProps)
 		row, err := s.dbSvc.UpdateRow(dbID, rowID, titlePtr, props)
 		if err != nil {
 			return "", "", err
@@ -690,6 +936,74 @@ func isReadAgentTool(name string) bool {
 		return true
 	}
 	return false
+}
+
+func isWriteAgentTool(name string) bool {
+	switch name {
+	case "create_page", "update_page_content", "append_blocks_to_page", "create_database_row", "update_database_row":
+		return true
+	}
+	return false
+}
+
+func requireNonEmptyStringArg(args map[string]any, key string) error {
+	v, ok := args[key].(string)
+	if !ok || strings.TrimSpace(v) == "" {
+		return fmt.Errorf("缺少必填字符串参数 %q", key)
+	}
+	return nil
+}
+
+func validateAgentToolCall(tc LLMToolCall) error {
+	if tc.ParseError != "" {
+		return fmt.Errorf("工具参数 JSON 解析失败: %s", tc.ParseError)
+	}
+	if !isReadAgentTool(tc.Name) && !isWriteAgentTool(tc.Name) {
+		return fmt.Errorf("未知工具 %q", tc.Name)
+	}
+	args := tc.Arguments
+	if args == nil {
+		args = map[string]any{}
+	}
+	switch tc.Name {
+	case "search_knowledge_base":
+		return requireNonEmptyStringArg(args, "query")
+	case "get_page_content":
+		return requireNonEmptyStringArg(args, "page_id")
+	case "list_pages":
+		return nil
+	case "query_database":
+		return requireNonEmptyStringArg(args, "database_id")
+	case "create_page":
+		if err := requireNonEmptyStringArg(args, "title"); err != nil {
+			return err
+		}
+		if _, ok := args["markdown_content"].(string); !ok {
+			return errors.New("缺少必填字符串参数 \"markdown_content\"")
+		}
+		return nil
+	case "update_page_content":
+		if err := requireNonEmptyStringArg(args, "page_id"); err != nil {
+			return err
+		}
+		return requireNonEmptyStringArg(args, "markdown_content")
+	case "append_blocks_to_page":
+		if err := requireNonEmptyStringArg(args, "page_id"); err != nil {
+			return err
+		}
+		return requireNonEmptyStringArg(args, "markdown_content")
+	case "create_database_row":
+		if err := requireNonEmptyStringArg(args, "database_id"); err != nil {
+			return err
+		}
+		return requireNonEmptyStringArg(args, "title")
+	case "update_database_row":
+		if err := requireNonEmptyStringArg(args, "database_id"); err != nil {
+			return err
+		}
+		return requireNonEmptyStringArg(args, "row_id")
+	}
+	return nil
 }
 
 func toolDisplayName(name string) string {

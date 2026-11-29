@@ -2,6 +2,7 @@ package services
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -46,8 +47,46 @@ func (s *ShareService) GetShareForPage(pageID string) (*models.PublicShare, erro
 	return &sh, nil
 }
 
+func normalizeShareExpiry(expiresAt *string) (*string, error) {
+	if expiresAt == nil {
+		return nil, nil
+	}
+	trimmed := strings.TrimSpace(*expiresAt)
+	if trimmed == "" {
+		return nil, nil
+	}
+	t, err := parseShareExpiry(trimmed)
+	if err != nil {
+		return nil, errors.New("过期时间格式无效")
+	}
+	normalized := t.UTC().Format(time.RFC3339)
+	return &normalized, nil
+}
+
+func parseShareExpiry(raw string) (time.Time, error) {
+	s := strings.TrimSpace(raw)
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t, nil
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t, nil
+	}
+	if d, err := time.Parse("2006-01-02", s); err == nil {
+		return time.Date(d.Year(), d.Month(), d.Day(), 23, 59, 59, 0, time.UTC), nil
+	}
+	return time.Time{}, errors.New("invalid expiry time")
+}
+
 func (s *ShareService) CreateOrUpdateShare(pageID, password string, clearPassword bool, expiresAt *string, isActive bool) (*models.PublicShare, error) {
-	if _, err := s.pageSvc.GetPage(pageID); err != nil {
+	page, err := s.pageSvc.GetPage(pageID)
+	if err != nil {
+		return nil, err
+	}
+	if page.IsTrashed {
+		return nil, errors.New("回收站中的页面无法设置公开分享")
+	}
+	normExpires, err := normalizeShareExpiry(expiresAt)
+	if err != nil {
 		return nil, err
 	}
 	existing, err := s.GetShareForPage(pageID)
@@ -77,7 +116,7 @@ func (s *ShareService) CreateOrUpdateShare(pageID, password string, clearPasswor
 		_, err = s.store.DB().Exec(`
 			INSERT INTO public_shares (id, page_id, token, password_hash, expires_at, is_active, view_count, created_at)
 			VALUES (?, ?, ?, ?, ?, ?, 0, ?)`,
-			id, pageID, token, passHash, expiresAt, activeInt, now)
+			id, pageID, token, passHash, normExpires, activeInt, now)
 		if err != nil {
 			return nil, err
 		}
@@ -97,7 +136,7 @@ func (s *ShareService) CreateOrUpdateShare(pageID, password string, clearPasswor
 
 	_, err = s.store.DB().Exec(`
 		UPDATE public_shares SET password_hash = ?, expires_at = ?, is_active = ? WHERE id = ?`,
-		curPassHash, expiresAt, activeInt, existing.ID)
+		curPassHash, normExpires, activeInt, existing.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -132,11 +171,10 @@ func (s *ShareService) AccessPublicShare(token, password string) (*PublicSharePa
 	if isActive != 1 {
 		return nil, errors.New("该分享链接已关闭")
 	}
-	if expiresAt.Valid && expiresAt.String != "" {
-		if expTime, parseErr := time.Parse(time.RFC3339, expiresAt.String); parseErr == nil {
-			if time.Now().After(expTime) {
-				return nil, errors.New("该分享链接已过期")
-			}
+	if expiresAt.Valid && strings.TrimSpace(expiresAt.String) != "" {
+		expTime, parseErr := parseShareExpiry(expiresAt.String)
+		if parseErr != nil || time.Now().After(expTime) {
+			return nil, errors.New("该分享链接已过期")
 		}
 	}
 
@@ -146,15 +184,16 @@ func (s *ShareService) AccessPublicShare(token, password string) (*PublicSharePa
 	}
 
 	if passHash != "" {
-		if password == "" || !crypto.CheckPassword(password, passHash) {
-			if password != "" {
-				return nil, errors.New("访问密码不正确")
-			}
+		trimmedPass := strings.TrimSpace(password)
+		if trimmedPass == "" {
 			return &PublicSharePayload{
 				NeedsPassword: true,
 				Title:         page.Title,
 				Icon:          page.Icon,
 			}, nil
+		}
+		if !crypto.CheckPassword(trimmedPass, passHash) {
+			return nil, errors.New("访问密码不正确")
 		}
 	}
 
@@ -184,6 +223,82 @@ func (s *ShareService) AccessPublicShare(token, password string) (*PublicSharePa
 		}
 	}
 	return payload, nil
+}
+
+// AuthorizeShareAsset verifies that shareToken is active, unexpired, matches expectedPageID,
+// and that the shared page (or its embedded/database rows) owns or references /uploads/<relPath>.
+func (s *ShareService) AuthorizeShareAsset(shareToken, expectedPageID, relPath string) bool {
+	if shareToken == "" || expectedPageID == "" || relPath == "" {
+		return false
+	}
+	var pageID string
+	var expiresAt sql.NullString
+	var isActive int
+	err := s.store.DB().QueryRow(`
+		SELECT page_id, expires_at, is_active
+		FROM public_shares WHERE token = ?`, shareToken).
+		Scan(&pageID, &expiresAt, &isActive)
+	if err != nil || isActive != 1 || pageID != expectedPageID {
+		return false
+	}
+	if expiresAt.Valid && strings.TrimSpace(expiresAt.String) != "" {
+		expTime, parseErr := parseShareExpiry(expiresAt.String)
+		if parseErr != nil || time.Now().After(expTime) {
+			return false
+		}
+	}
+
+	page, err := s.pageSvc.GetPage(pageID)
+	if err != nil || page.IsTrashed {
+		return false
+	}
+
+	cleanRel := strings.TrimPrefix(strings.ReplaceAll(relPath, "\\", "/"), "/")
+	uploadURL := "/uploads/" + cleanRel
+
+	if s.pageOwnsOrReferencesAsset(page, cleanRel, uploadURL) {
+		return true
+	}
+
+	// Check database rows belonging to this shared database page or embedded inline databases
+	var dbIDs []string
+	if page.IsDatabase {
+		if dbMeta, err := s.dbSvc.GetDatabaseByPageID(page.ID); err == nil {
+			dbIDs = append(dbIDs, dbMeta.ID)
+		}
+	}
+	if root, err := ParseTipTapDoc(page.ContentJSON); err == nil {
+		dbIDs = append(dbIDs, collectInlineDBIDs(root)...)
+	}
+	for _, dbID := range dbIDs {
+		rows, err := s.dbSvc.ListRows(dbID)
+		if err != nil {
+			continue
+		}
+		for i := range rows {
+			if s.pageOwnsOrReferencesAsset(&rows[i], cleanRel, uploadURL) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *ShareService) pageOwnsOrReferencesAsset(page *models.Page, cleanRel, uploadURL string) bool {
+	if page == nil {
+		return false
+	}
+	if strings.Contains(page.CoverURL, uploadURL) || strings.Contains(string(page.ContentJSON), uploadURL) {
+		return true
+	}
+	if len(page.Properties) > 0 {
+		if propBytes, err := json.Marshal(page.Properties); err == nil && strings.Contains(string(propBytes), uploadURL) {
+			return true
+		}
+	}
+	var exists int
+	err := s.store.DB().QueryRow(`SELECT 1 FROM assets WHERE storage_path = ? AND page_id = ? LIMIT 1`, cleanRel, page.ID).Scan(&exists)
+	return err == nil && exists == 1
 }
 
 func collectInlineDBIDs(n TipTapNode) []string {

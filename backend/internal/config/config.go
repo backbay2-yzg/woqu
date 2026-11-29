@@ -5,6 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"net"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,6 +24,8 @@ type Config struct {
 	InitialPassword  string
 	DevMode          bool
 	AllowPrivateClip bool
+	TrustedProxies   []netip.Prefix
+	AllowedOrigins   []string
 }
 
 type persistedSecrets struct {
@@ -75,7 +80,120 @@ func Load() (*Config, error) {
 		InitialPassword:  os.Getenv("WOQU_INITIAL_PASSWORD"),
 		DevMode:          parseBoolEnv("WOQU_DEV"),
 		AllowPrivateClip: parseBoolEnv("WOQU_ALLOW_PRIVATE_CLIP"),
+		TrustedProxies:   parseTrustedProxies(os.Getenv("WOQU_TRUSTED_PROXIES")),
+		AllowedOrigins:   parseAllowedOrigins(os.Getenv("WOQU_ALLOWED_ORIGINS")),
 	}, nil
+}
+
+// IsTrustedProxy reports whether remoteAddr belongs to one of the configured TrustedProxies.
+func (c *Config) IsTrustedProxy(remoteAddr string) bool {
+	if c == nil || len(c.TrustedProxies) == 0 {
+		return false
+	}
+	host := strings.TrimSpace(remoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, pfx := range c.TrustedProxies {
+		if pfx.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsAllowedOrigin checks whether origin is permitted by WOQU_ALLOWED_ORIGINS or DevMode localhost rules.
+func (c *Config) IsAllowedOrigin(origin string) bool {
+	norm := normalizeOrigin(origin)
+	if norm == "" {
+		return false
+	}
+	if c != nil {
+		for _, allowed := range c.AllowedOrigins {
+			if norm == allowed {
+				return true
+			}
+		}
+		if c.DevMode && isLocalDevOrigin(norm) {
+			return true
+		}
+	}
+	return false
+}
+
+func isLocalDevOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+func normalizeOrigin(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return ""
+	}
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+}
+
+func parseTrustedProxies(raw string) []netip.Prefix {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var prefixes []netip.Prefix
+	for _, item := range strings.Split(raw, ",") {
+		entry := strings.TrimSpace(item)
+		if entry == "" {
+			continue
+		}
+		if strings.Contains(entry, "/") {
+			if pfx, err := netip.ParsePrefix(entry); err == nil {
+				prefixes = append(prefixes, pfx.Masked())
+			}
+			continue
+		}
+		if addr, err := netip.ParseAddr(entry); err == nil {
+			addr = addr.Unmap()
+			bits := 32
+			if addr.Is6() {
+				bits = 128
+			}
+			prefixes = append(prefixes, netip.PrefixFrom(addr, bits))
+		}
+	}
+	return prefixes
+}
+
+func parseAllowedOrigins(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	for _, item := range strings.Split(raw, ",") {
+		norm := normalizeOrigin(item)
+		if norm == "" {
+			continue
+		}
+		if _, ok := seen[norm]; ok {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	return out
 }
 
 type rawSecrets struct {

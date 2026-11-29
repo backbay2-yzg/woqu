@@ -45,7 +45,7 @@ func (s *VersionService) SaveSnapshot(pageID, source, note string) (*models.Page
 			if lastTitle == title && lastContent == contentJSON {
 				return nil, nil
 			}
-			if t, parseErr := time.Parse(time.RFC3339, lastCreated); parseErr == nil {
+			if t, parseErr := time.Parse(time.RFC3339Nano, lastCreated); parseErr == nil {
 				if time.Since(t) < 5*time.Minute {
 					return nil, nil
 				}
@@ -54,7 +54,7 @@ func (s *VersionService) SaveSnapshot(pageID, source, note string) (*models.Page
 	}
 
 	id := uuid.NewString()
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := time.Now().UTC().Format(utcNanoLayout)
 	_, err = conn.Exec(`
 		INSERT INTO page_versions (id, page_id, title, content_json, properties_json, source, note, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,

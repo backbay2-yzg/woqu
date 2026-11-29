@@ -1,15 +1,16 @@
 package services
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"math"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -37,7 +38,7 @@ func NewAIService(store *db.Store, cfg *config.Config, pageSvc *PageService, dbS
 		cfg:        cfg,
 		pageSvc:    pageSvc,
 		dbSvc:      dbSvc,
-		httpClient: &http.Client{Timeout: 120 * time.Second},
+		httpClient: newHardenedAIHTTPClient(),
 	}
 	svc.seedBuiltinPromptTemplates()
 	return svc
@@ -49,6 +50,8 @@ type rawProvider struct {
 	ProviderType string
 	BaseURL      string
 	APIKey       string
+	EncKey       string
+	DecryptErr   error
 	Models       []string
 	IsEnabled    bool
 }
@@ -67,10 +70,11 @@ type LLMToolDef struct {
 }
 
 type LLMToolCall struct {
-	ID        string         `json:"id"`
-	Name      string         `json:"name"`
-	Arguments map[string]any `json:"arguments"`
-	RawArgs   string         `json:"-"`
+	ID         string         `json:"id"`
+	Name       string         `json:"name"`
+	Arguments  map[string]any `json:"arguments"`
+	RawArgs    string         `json:"-"`
+	ParseError string         `json:"-"`
 }
 
 type LLMResponse struct {
@@ -85,6 +89,42 @@ type UpsertProviderInput struct {
 	APIKey       *string  `json:"api_key"`
 	Models       []string `json:"models"`
 	IsEnabled    *bool    `json:"is_enabled"`
+}
+
+type FetchModelsInput struct {
+	ProviderID   string `json:"provider_id"`
+	ProviderType string `json:"provider_type"`
+	BaseURL      string `json:"base_url"`
+	APIKey       string `json:"api_key"`
+}
+
+type RemoteModelInfo struct {
+	ID          string `json:"id"`
+	DisplayName string `json:"display_name,omitempty"`
+	OwnedBy     string `json:"owned_by,omitempty"`
+}
+
+type FetchModelsResult struct {
+	Models   []string          `json:"models"`
+	Items    []RemoteModelInfo `json:"items"`
+	Endpoint string            `json:"endpoint"`
+}
+
+func normalizeModelList(models []string) []string {
+	seen := make(map[string]struct{}, len(models))
+	out := make([]string, 0, len(models))
+	for _, m := range models {
+		trimmed := strings.TrimSpace(m)
+		if trimmed == "" {
+			continue
+		}
+		if _, exists := seen[trimmed]; exists {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
 }
 
 func (s *AIService) ListProviders() ([]models.AIProvider, error) {
@@ -113,6 +153,8 @@ func (s *AIService) ListProviders() ([]models.AIProvider, error) {
 			if plain, err := crypto.Decrypt(encKey, s.cfg.MasterKey); err == nil && plain != "" {
 				p.HasAPIKey = true
 				p.APIKeyMasked = crypto.MaskSecret(plain)
+			} else if err != nil {
+				slog.Warn("failed to decrypt AI provider api key; master key may have changed", "provider_id", p.ID, "provider_name", p.Name, "err", err)
 			}
 		}
 		list = append(list, p)
@@ -123,38 +165,62 @@ func (s *AIService) ListProviders() ([]models.AIProvider, error) {
 	return list, nil
 }
 
+func normalizeProviderType(raw string) (string, error) {
+	pType := strings.TrimSpace(raw)
+	if pType == "" {
+		return "openai_compatible", nil
+	}
+	switch pType {
+	case "openai_compatible", "anthropic", "gemini":
+		return pType, nil
+	default:
+		return "", fmt.Errorf("不支持的协议类型: %s", pType)
+	}
+}
+
+func defaultProviderBaseURL(pType string) string {
+	switch pType {
+	case "anthropic":
+		return "https://api.anthropic.com"
+	case "gemini":
+		return "https://generativelanguage.googleapis.com"
+	default:
+		return "https://api.openai.com/v1"
+	}
+}
+
+func isMaskedMatch(candidate, actual string) bool {
+	if candidate == "" || actual == "" {
+		return false
+	}
+	return candidate == crypto.MaskSecret(actual) && candidate != actual
+}
+
 func (s *AIService) CreateProvider(in UpsertProviderInput) (*models.AIProvider, error) {
 	if strings.TrimSpace(in.Name) == "" {
-		return nil, errors.New("provider name is required")
+		return nil, errors.New("请填写供应商显示名称")
 	}
-	pType := in.ProviderType
-	if pType == "" {
-		pType = "openai_compatible"
+	pType, err := normalizeProviderType(in.ProviderType)
+	if err != nil {
+		return nil, err
 	}
 	baseURL := strings.TrimRight(strings.TrimSpace(in.BaseURL), "/")
 	if baseURL == "" {
-		switch pType {
-		case "openai_compatible":
-			baseURL = "https://api.openai.com/v1"
-		case "anthropic":
-			baseURL = "https://api.anthropic.com"
-		case "gemini":
-			baseURL = "https://generativelanguage.googleapis.com"
-		}
+		baseURL = defaultProviderBaseURL(pType)
+	}
+	baseURL, err = validateProviderBaseURL(baseURL)
+	if err != nil {
+		return nil, err
 	}
 
 	var encKey string
 	if in.APIKey != nil && strings.TrimSpace(*in.APIKey) != "" {
-		var err error
 		encKey, err = crypto.Encrypt(strings.TrimSpace(*in.APIKey), s.cfg.MasterKey)
 		if err != nil {
 			return nil, err
 		}
 	}
-	modelsList := in.Models
-	if modelsList == nil {
-		modelsList = []string{}
-	}
+	modelsList := normalizeModelList(in.Models)
 	modelsBytes, _ := json.Marshal(modelsList)
 	enabled := 1
 	if in.IsEnabled != nil && !*in.IsEnabled {
@@ -162,8 +228,8 @@ func (s *AIService) CreateProvider(in UpsertProviderInput) (*models.AIProvider, 
 	}
 
 	id := uuid.NewString()
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	_, err := s.store.DB().Exec(`
+	now := time.Now().UTC().Format(utcNanoLayout)
+	_, err = s.store.DB().Exec(`
 		INSERT INTO ai_providers (id, name, provider_type, base_url, api_key_encrypted, models_json, is_enabled, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, strings.TrimSpace(in.Name), pType, baseURL, encKey, string(modelsBytes), enabled, now, now)
@@ -171,22 +237,24 @@ func (s *AIService) CreateProvider(in UpsertProviderInput) (*models.AIProvider, 
 		return nil, err
 	}
 
-	// Auto-wire default routing if unset
-	routing := s.GetRouting()
-	if len(modelsList) > 0 && routing.Chat == nil {
-		target := &models.AIModelTarget{ProviderID: id, Model: modelsList[0]}
-		routing.Chat = target
-		routing.Writing = target
-		routing.Summary = target
-		routing.Autofill = target
-		_ = s.SaveRouting(routing)
+	// Auto-wire default routing if unset and provider is enabled
+	if enabled == 1 && len(modelsList) > 0 {
+		routing := s.GetRouting()
+		if routing.Chat == nil {
+			target := &models.AIModelTarget{ProviderID: id, Model: modelsList[0]}
+			routing.Chat = target
+			routing.Writing = target
+			routing.Summary = target
+			routing.Autofill = target
+			_ = s.SaveRouting(routing)
+		}
 	}
 
 	return s.getMaskedProvider(id)
 }
 
 func (s *AIService) UpdateProvider(id string, in UpsertProviderInput) (*models.AIProvider, error) {
-	raw, err := s.getRawProvider(id)
+	raw, err := s.getProviderRecord(id)
 	if err != nil {
 		return nil, err
 	}
@@ -195,16 +263,22 @@ func (s *AIService) UpdateProvider(id string, in UpsertProviderInput) (*models.A
 		name = strings.TrimSpace(in.Name)
 	}
 	pType := raw.ProviderType
-	if in.ProviderType != "" {
-		pType = in.ProviderType
+	if strings.TrimSpace(in.ProviderType) != "" {
+		pType, err = normalizeProviderType(in.ProviderType)
+		if err != nil {
+			return nil, err
+		}
 	}
 	baseURL := raw.BaseURL
 	if strings.TrimSpace(in.BaseURL) != "" {
-		baseURL = strings.TrimRight(strings.TrimSpace(in.BaseURL), "/")
+		baseURL, err = validateProviderBaseURL(in.BaseURL)
+		if err != nil {
+			return nil, err
+		}
 	}
-	modelsList := raw.Models
+	modelsList := normalizeModelList(raw.Models)
 	if in.Models != nil {
-		modelsList = in.Models
+		modelsList = normalizeModelList(in.Models)
 	}
 	enabled := raw.IsEnabled
 	if in.IsEnabled != nil {
@@ -215,21 +289,28 @@ func (s *AIService) UpdateProvider(id string, in UpsertProviderInput) (*models.A
 		enabledInt = 1
 	}
 
-	var encKey string
+	encKey := raw.EncKey
 	if in.APIKey != nil {
 		trimmed := strings.TrimSpace(*in.APIKey)
-		if trimmed != "" {
+		if trimmed == "" {
+			if raw.DecryptErr != nil {
+				return nil, errors.New("原 API Key 无法解密（可能因更换服务器或 WOQU_MASTER_KEY 变更），请重新输入新的 API Key")
+			}
+			encKey = ""
+		} else if raw.DecryptErr == nil && isMaskedMatch(trimmed, raw.APIKey) {
+			encKey = raw.EncKey
+		} else {
 			encKey, err = crypto.Encrypt(trimmed, s.cfg.MasterKey)
 			if err != nil {
 				return nil, err
 			}
 		}
-	} else {
-		_ = s.store.DB().QueryRow(`SELECT api_key_encrypted FROM ai_providers WHERE id = ?`, id).Scan(&encKey)
+	} else if raw.DecryptErr != nil {
+		return nil, errors.New("原 API Key 无法解密（可能因更换服务器或 WOQU_MASTER_KEY 变更），请重新输入新的 API Key")
 	}
 
 	modelsBytes, _ := json.Marshal(modelsList)
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := time.Now().UTC().Format(utcNanoLayout)
 	_, err = s.store.DB().Exec(`
 		UPDATE ai_providers SET name = ?, provider_type = ?, base_url = ?, api_key_encrypted = ?, models_json = ?, is_enabled = ?, updated_at = ?
 		WHERE id = ?`,
@@ -237,12 +318,70 @@ func (s *AIService) UpdateProvider(id string, in UpsertProviderInput) (*models.A
 	if err != nil {
 		return nil, err
 	}
+
+	if in.Models != nil {
+		s.syncRoutingForProviderModels(id, modelsList)
+	}
 	return s.getMaskedProvider(id)
 }
 
 func (s *AIService) DeleteProvider(id string) error {
-	_, err := s.store.DB().Exec(`DELETE FROM ai_providers WHERE id = ?`, id)
-	return err
+	if _, err := s.store.DB().Exec(`DELETE FROM ai_providers WHERE id = ?`, id); err != nil {
+		return err
+	}
+	s.removeProviderFromRouting(id)
+	return nil
+}
+
+func (s *AIService) syncRoutingForProviderModels(providerID string, modelsList []string) {
+	routing := s.GetRouting()
+	modelSet := make(map[string]struct{}, len(modelsList))
+	for _, m := range modelsList {
+		modelSet[m] = struct{}{}
+	}
+	changed := false
+	updateSlot := func(slot **models.AIModelTarget) {
+		t := *slot
+		if t == nil || t.ProviderID != providerID {
+			return
+		}
+		if len(modelsList) == 0 {
+			*slot = nil
+			changed = true
+			return
+		}
+		if _, ok := modelSet[t.Model]; !ok {
+			*slot = &models.AIModelTarget{ProviderID: providerID, Model: modelsList[0]}
+			changed = true
+		}
+	}
+	updateSlot(&routing.Chat)
+	updateSlot(&routing.Writing)
+	updateSlot(&routing.Summary)
+	updateSlot(&routing.Autofill)
+	updateSlot(&routing.Embedding)
+	if changed {
+		_ = s.SaveRouting(routing)
+	}
+}
+
+func (s *AIService) removeProviderFromRouting(providerID string) {
+	routing := s.GetRouting()
+	changed := false
+	clearSlot := func(slot **models.AIModelTarget) {
+		if *slot != nil && (*slot).ProviderID == providerID {
+			*slot = nil
+			changed = true
+		}
+	}
+	clearSlot(&routing.Chat)
+	clearSlot(&routing.Writing)
+	clearSlot(&routing.Summary)
+	clearSlot(&routing.Autofill)
+	clearSlot(&routing.Embedding)
+	if changed {
+		_ = s.SaveRouting(routing)
+	}
 }
 
 func (s *AIService) getMaskedProvider(id string) (*models.AIProvider, error) {
@@ -258,7 +397,7 @@ func (s *AIService) getMaskedProvider(id string) (*models.AIProvider, error) {
 	return nil, errors.New("provider not found")
 }
 
-func (s *AIService) getRawProvider(id string) (*rawProvider, error) {
+func (s *AIService) getProviderRecord(id string) (*rawProvider, error) {
 	var rp rawProvider
 	var encKey, modelsStr string
 	var enabled int
@@ -270,15 +409,28 @@ func (s *AIService) getRawProvider(id string) (*rawProvider, error) {
 		return nil, err
 	}
 	rp.IsEnabled = enabled == 1
+	rp.EncKey = encKey
 	_ = json.Unmarshal([]byte(modelsStr), &rp.Models)
 	if encKey != "" {
-		plain, err := crypto.Decrypt(encKey, s.cfg.MasterKey)
-		if err != nil {
-			return nil, fmt.Errorf("failed to decrypt provider api key: %w", err)
+		plain, decErr := crypto.Decrypt(encKey, s.cfg.MasterKey)
+		if decErr != nil {
+			rp.DecryptErr = decErr
+		} else {
+			rp.APIKey = plain
 		}
-		rp.APIKey = plain
 	}
 	return &rp, nil
+}
+
+func (s *AIService) getRawProvider(id string) (*rawProvider, error) {
+	rp, err := s.getProviderRecord(id)
+	if err != nil {
+		return nil, err
+	}
+	if rp.DecryptErr != nil {
+		return nil, fmt.Errorf("无法解密该模型提供商的 API Key（可能因更换服务器或 WOQU_MASTER_KEY 变更），请在设置中重新填写 API Key: %w", rp.DecryptErr)
+	}
+	return rp, nil
 }
 
 func (s *AIService) GetRouting() models.AIRouting {
@@ -291,9 +443,29 @@ func (s *AIService) GetRouting() models.AIRouting {
 	return r
 }
 
+func normalizeRoutingTarget(t *models.AIModelTarget) *models.AIModelTarget {
+	if t == nil {
+		return nil
+	}
+	pid := strings.TrimSpace(t.ProviderID)
+	if pid == "" {
+		return nil
+	}
+	return &models.AIModelTarget{
+		ProviderID: pid,
+		Model:      strings.TrimSpace(t.Model),
+	}
+}
+
 func (s *AIService) SaveRouting(r models.AIRouting) error {
+	r.Chat = normalizeRoutingTarget(r.Chat)
+	r.Writing = normalizeRoutingTarget(r.Writing)
+	r.Summary = normalizeRoutingTarget(r.Summary)
+	r.Autofill = normalizeRoutingTarget(r.Autofill)
+	r.Embedding = normalizeRoutingTarget(r.Embedding)
+
 	b, _ := json.Marshal(r)
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := time.Now().UTC().Format(utcNanoLayout)
 	_, err := s.store.DB().Exec(`
 		INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
 		ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
@@ -301,13 +473,40 @@ func (s *AIService) SaveRouting(r models.AIRouting) error {
 	return err
 }
 
+func (s *AIService) resolveRoutingTarget(t *models.AIModelTarget) (*rawProvider, string, bool) {
+	if t == nil || strings.TrimSpace(t.ProviderID) == "" {
+		return nil, "", false
+	}
+	rp, err := s.getRawProvider(t.ProviderID)
+	if err != nil || !rp.IsEnabled {
+		return nil, "", false
+	}
+	m := strings.TrimSpace(t.Model)
+	if len(rp.Models) > 0 {
+		found := false
+		for _, cand := range rp.Models {
+			if cand == m {
+				found = true
+				break
+			}
+		}
+		if !found {
+			m = rp.Models[0]
+		}
+	}
+	if m == "" {
+		return nil, "", false
+	}
+	return rp, m, true
+}
+
 func (s *AIService) resolveTarget(task, overrideProviderID, overrideModel string) (*rawProvider, string, error) {
-	if overrideProviderID != "" {
-		rp, err := s.getRawProvider(overrideProviderID)
+	if strings.TrimSpace(overrideProviderID) != "" {
+		rp, err := s.getRawProvider(strings.TrimSpace(overrideProviderID))
 		if err != nil {
 			return nil, "", err
 		}
-		m := overrideModel
+		m := strings.TrimSpace(overrideModel)
 		if m == "" && len(rp.Models) > 0 {
 			m = rp.Models[0]
 		}
@@ -331,23 +530,17 @@ func (s *AIService) resolveTarget(task, overrideProviderID, overrideModel string
 	default:
 		target = routing.Chat
 	}
-	if target == nil && task != "embedding" {
-		target = routing.Chat
-	}
-	if target != nil && target.ProviderID != "" {
-		if rp, err := s.getRawProvider(target.ProviderID); err == nil && rp.IsEnabled {
-			m := target.Model
-			if m == "" && len(rp.Models) > 0 {
-				m = rp.Models[0]
-			}
-			if m != "" {
-				return rp, m, nil
-			}
-		}
-	}
 
+	if rp, m, ok := s.resolveRoutingTarget(target); ok {
+		return rp, m, nil
+	}
 	if task == "embedding" {
-		return nil, "", errors.New("未配置 Embedding 向量模型")
+		return nil, "", fmt.Errorf("未配置 Embedding 向量模型: %w", ErrEmbeddingNotConfigured)
+	}
+	if task != "chat" {
+		if rp, m, ok := s.resolveRoutingTarget(routing.Chat); ok {
+			return rp, m, nil
+		}
 	}
 
 	// Fallback: first enabled provider with at least 1 model
@@ -356,7 +549,7 @@ func (s *AIService) resolveTarget(task, overrideProviderID, overrideModel string
 		for _, p := range list {
 			if p.IsEnabled && len(p.Models) > 0 {
 				rp, err := s.getRawProvider(p.ID)
-				if err == nil {
+				if err == nil && rp.IsEnabled && len(rp.Models) > 0 {
 					return rp, rp.Models[0], nil
 				}
 			}
@@ -371,14 +564,134 @@ func (s *AIService) TestProvider(ctx context.Context, id, model string) (string,
 	if err != nil {
 		return "", 0, err
 	}
+	testCtx, cancel := withDefaultTimeout(ctx, 45*time.Second)
+	defer cancel()
 	start := time.Now()
-	resp, err := s.callChat(ctx, rp, m, []LLMMessage{
+	resp, err := s.callChat(testCtx, rp, m, []LLMMessage{
 		{Role: "user", Content: "Reply with only OK."},
 	}, nil, nil)
 	if err != nil {
 		return "", 0, err
 	}
 	return resp.Content, time.Since(start).Milliseconds(), nil
+}
+
+// FetchModels queries a provider's model listing endpoint (/models, /Model, /api/tags, or native Anthropic/Gemini).
+func (s *AIService) FetchModels(ctx context.Context, in FetchModelsInput) (*FetchModelsResult, error) {
+	providerType := strings.TrimSpace(in.ProviderType)
+	baseURL := strings.TrimSpace(in.BaseURL)
+	apiKey := strings.TrimSpace(in.APIKey)
+
+	if pid := strings.TrimSpace(in.ProviderID); pid != "" {
+		rp, err := s.getProviderRecord(pid)
+		if err != nil {
+			return nil, fmt.Errorf("未找到指定的模型提供商: %w", err)
+		}
+		if providerType == "" {
+			providerType = rp.ProviderType
+		}
+		if baseURL == "" {
+			baseURL = rp.BaseURL
+		}
+		if apiKey == "" || (rp.DecryptErr == nil && isMaskedMatch(apiKey, rp.APIKey)) {
+			if rp.DecryptErr != nil {
+				return nil, errors.New("原 API Key 无法解密（可能因更换服务器或 WOQU_MASTER_KEY 变更），请重新输入 API Key 后重试")
+			}
+			apiKey = rp.APIKey
+		}
+	}
+
+	var err error
+	providerType, err = normalizeProviderType(providerType)
+	if err != nil {
+		return nil, err
+	}
+	baseURL = strings.TrimRight(baseURL, "/")
+	if baseURL == "" {
+		baseURL = defaultProviderBaseURL(providerType)
+	}
+	baseURL, err = validateProviderBaseURL(baseURL)
+	if err != nil {
+		return nil, err
+	}
+
+	fetchCtx, cancel := withDefaultTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	candidates := buildModelEndpointCandidates(providerType, baseURL, apiKey)
+	var lastAttemptErr error
+
+	for i, cand := range candidates {
+		req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, cand.requestURL, nil)
+		if err != nil {
+			return nil, fmt.Errorf("构造模型请求失败 (%s): %w", cand.displayURL, sanitizeAPIError(err, apiKey))
+		}
+		req.Header.Set("Accept", "application/json")
+		switch providerType {
+		case "anthropic":
+			req.Header.Set("anthropic-version", "2023-06-01")
+			if apiKey != "" {
+				req.Header.Set("x-api-key", apiKey)
+			}
+		case "gemini":
+			if apiKey != "" {
+				req.Header.Set("x-goog-api-key", apiKey)
+			}
+		default:
+			if apiKey != "" {
+				req.Header.Set("Authorization", "Bearer "+apiKey)
+			}
+		}
+
+		resp, err := s.httpClient.Do(req)
+		if err != nil {
+			safeErr := sanitizeAPIError(err, apiKey)
+			var urlErr *url.Error
+			if errors.As(safeErr, &urlErr) && urlErr.Err != nil {
+				return nil, fmt.Errorf("连接模型接口失败 (%s): %w", cand.displayURL, urlErr.Err)
+			}
+			return nil, fmt.Errorf("连接模型接口失败 (%s): %w", cand.displayURL, safeErr)
+		}
+
+		bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("读取模型列表响应失败 (%s): %w", cand.displayURL, sanitizeAPIError(readErr, apiKey))
+		}
+
+		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+			lastAttemptErr = fmt.Errorf("接口 %s 返回 %d", cand.displayURL, resp.StatusCode)
+			continue
+		}
+		if resp.StatusCode >= 300 {
+			snippet := truncateRunes(redactSecrets(strings.TrimSpace(string(bodyBytes)), apiKey), 300)
+			return nil, fmt.Errorf("获取模型列表失败 (%d): %s", resp.StatusCode, snippet)
+		}
+
+		items, parseErr := parseRemoteModelsResponse(bodyBytes, providerType)
+		if parseErr != nil {
+			lastAttemptErr = fmt.Errorf("解析模型列表失败 (%s): %w", cand.displayURL, parseErr)
+			if i < len(candidates)-1 {
+				continue
+			}
+			return nil, lastAttemptErr
+		}
+
+		ids := make([]string, 0, len(items))
+		for _, item := range items {
+			ids = append(ids, item.ID)
+		}
+		return &FetchModelsResult{
+			Models:   ids,
+			Items:    items,
+			Endpoint: cand.displayURL,
+		}, nil
+	}
+
+	if lastAttemptErr != nil {
+		return nil, lastAttemptErr
+	}
+	return nil, errors.New("未能从模型接口获取到模型列表")
 }
 
 // StreamText streams a single-turn AI writing/rewrite completion for editor inline tools or prompts.
@@ -451,7 +764,10 @@ func (s *AIService) AutofillDatabase(ctx context.Context, dbID, propID string, r
 	}
 	rowFilter := make(map[string]bool)
 	for _, rid := range rowIDs {
-		rowFilter[rid] = true
+		trimmed := strings.TrimSpace(rid)
+		if trimmed != "" {
+			rowFilter[trimmed] = true
+		}
 	}
 
 	rp, m, err := s.resolveTarget("autofill", "", "")
@@ -460,6 +776,7 @@ func (s *AIService) AutofillDatabase(ctx context.Context, dbID, propID string, r
 	}
 
 	updated := 0
+	var rowErrs []error
 	for _, row := range rows {
 		if len(rowFilter) > 0 && !rowFilter[row.ID] {
 			continue
@@ -469,12 +786,22 @@ func (s *AIService) AutofillDatabase(ctx context.Context, dbID, propID string, r
 				continue
 			}
 		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if len(rowErrs) > 0 {
+				return updated, fmt.Errorf("已填充 %d 行，执行中断 (%v): %w", updated, ctxErr, rowErrs[0])
+			}
+			return updated, ctxErr
+		}
 
 		var ctxBuf strings.Builder
 		ctxBuf.WriteString("记录标题: " + row.Title + "\n")
 		for _, srcID := range targetProp.AISourcePropIDs {
+			name := propNames[srcID]
+			if name == "" {
+				continue
+			}
 			if val, ok := row.Properties[srcID]; ok && val != nil {
-				ctxBuf.WriteString(fmt.Sprintf("%s: %v\n", propNames[srcID], val))
+				ctxBuf.WriteString(fmt.Sprintf("%s: %v\n", name, val))
 			}
 		}
 		if strings.TrimSpace(row.PlainText) != "" {
@@ -491,15 +818,48 @@ func (s *AIService) AutofillDatabase(ctx context.Context, dbID, propID string, r
 			{Role: "user", Content: fmt.Sprintf("任务要求：%s\n\n数据上下文：\n%s", prompt, ctxBuf.String())},
 		}, nil, nil)
 		if err != nil {
-			return updated, err
+			if ctx.Err() != nil {
+				return updated, err
+			}
+			rowErrs = append(rowErrs, fmt.Errorf("记录「%s」生成失败: %w", row.Title, err))
+			continue
 		}
 
 		val := strings.TrimSpace(resp.Content)
-		if _, err := s.dbSvc.UpdateRow(dbID, row.ID, nil, map[string]any{propID: val}); err == nil {
-			updated++
+		if val == "" {
+			rowErrs = append(rowErrs, fmt.Errorf("记录「%s」返回空内容", row.Title))
+			continue
 		}
+		if _, err := s.dbSvc.UpdateRow(dbID, row.ID, nil, map[string]any{propID: val}); err != nil {
+			rowErrs = append(rowErrs, fmt.Errorf("记录「%s」保存失败: %w", row.Title, err))
+			continue
+		}
+		updated++
+	}
+
+	if len(rowErrs) > 0 {
+		if updated == 0 {
+			if len(rowErrs) == 1 {
+				return 0, rowErrs[0]
+			}
+			return 0, fmt.Errorf("批量填充全部失败 (%d 行): %w", len(rowErrs), rowErrs[0])
+		}
+		return updated, fmt.Errorf("已填充 %d 行，另有 %d 行失败: %w", updated, len(rowErrs), rowErrs[0])
 	}
 	return updated, nil
+}
+
+func validateEmbeddingVector(vec []float32) error {
+	if len(vec) == 0 {
+		return errors.New("embedding vector is empty")
+	}
+	for _, v := range vec {
+		f := float64(v)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return errors.New("embedding vector contains invalid NaN/Inf values")
+		}
+	}
+	return nil
 }
 
 // ComputeEmbeddings satisfies search.EmbedFunc using the configured embedding model.
@@ -508,82 +868,60 @@ func (s *AIService) ComputeEmbeddings(ctx context.Context, texts []string) ([][]
 	if err != nil {
 		return nil, "", err
 	}
+	if len(texts) == 0 {
+		return [][]float32{}, m, nil
+	}
+	embedCtx, cancel := withDefaultTimeout(ctx, 60*time.Second)
+	defer cancel()
 
 	switch rp.ProviderType {
+	case "anthropic":
+		return nil, "", errors.New("Anthropic 协议不支持向量 Embedding 接口，请选择 OpenAI 兼容或 Gemini 模型")
 	case "gemini":
-		var vecs [][]float32
-		for _, t := range texts {
-			url := fmt.Sprintf("%s/v1beta/models/%s:embedContent?key=%s", rp.BaseURL, m, rp.APIKey)
-			body, _ := json.Marshal(map[string]any{
-				"content": map[string]any{
-					"parts": []map[string]string{{"text": t}},
-				},
-			})
-			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-			req.Header.Set("Content-Type", "application/json")
-			resp, err := s.httpClient.Do(req)
-			if err != nil {
-				return nil, "", err
-			}
-			respBytes, _ := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
-			if resp.StatusCode >= 300 {
-				return nil, "", fmt.Errorf("gemini embedding error (%d): %s", resp.StatusCode, string(respBytes))
-			}
-			var parsed struct {
-				Embedding struct {
-					Values []float32 `json:"values"`
-				} `json:"embedding"`
-			}
-			if err := json.Unmarshal(respBytes, &parsed); err != nil {
-				return nil, "", err
-			}
-			vecs = append(vecs, parsed.Embedding.Values)
-		}
-		return vecs, m, nil
-
-	default: // openai_compatible
-		url := rp.BaseURL + "/embeddings"
-		if !strings.HasSuffix(rp.BaseURL, "/v1") && !strings.Contains(rp.BaseURL, "/v1") {
-			url = rp.BaseURL + "/v1/embeddings"
-		}
-		body, _ := json.Marshal(map[string]any{
-			"model": m,
-			"input": texts,
-		})
-		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
-		if rp.APIKey != "" {
-			req.Header.Set("Authorization", "Bearer "+rp.APIKey)
-		}
-		resp, err := s.httpClient.Do(req)
-		if err != nil {
-			return nil, "", err
-		}
-		respBytes, _ := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if resp.StatusCode >= 300 {
-			return nil, "", fmt.Errorf("embedding error (%d): %s", resp.StatusCode, string(respBytes))
-		}
-		var parsed struct {
-			Data []struct {
-				Index     int       `json:"index"`
-				Embedding []float32 `json:"embedding"`
-			} `json:"data"`
-		}
-		if err := json.Unmarshal(respBytes, &parsed); err != nil {
-			return nil, "", err
-		}
-		vecs := make([][]float32, len(parsed.Data))
-		for i, d := range parsed.Data {
-			idx := d.Index
-			if idx < 0 || idx >= len(vecs) {
-				idx = i
-			}
-			vecs[idx] = d.Embedding
-		}
-		return vecs, m, nil
+		return s.computeGeminiEmbeddings(embedCtx, rp, m, texts)
+	default:
+		return s.computeOpenAIEmbeddings(embedCtx, rp, m, texts)
 	}
+}
+
+type thinkingCallbackKey struct{}
+
+// WithThinkingCallback attaches an optional streaming reasoning/thinking callback to ctx.
+func WithThinkingCallback(ctx context.Context, fn func(string) error) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, thinkingCallbackKey{}, fn)
+}
+
+func getThinkingCallback(ctx context.Context) func(string) error {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(thinkingCallbackKey{}).(func(string) error)
+	return fn
+}
+
+func nonNilArgs(args map[string]any) map[string]any {
+	if args == nil {
+		return map[string]any{}
+	}
+	return args
+}
+
+func decodeToolArgs(raw string) (map[string]any, string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return map[string]any{}, ""
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &args); err != nil {
+		return map[string]any{}, err.Error()
+	}
+	if args == nil {
+		return map[string]any{}, "tool arguments must be a JSON object"
+	}
+	return args, ""
 }
 
 func (s *AIService) callChat(
@@ -594,562 +932,21 @@ func (s *AIService) callChat(
 	tools []LLMToolDef,
 	onDelta func(string) error,
 ) (*LLMResponse, error) {
+	timeout := 120 * time.Second
+	if onDelta != nil {
+		timeout = 300 * time.Second
+	}
+	callCtx, cancel := withDefaultTimeout(ctx, timeout)
+	defer cancel()
+
 	switch rp.ProviderType {
 	case "anthropic":
-		return s.callAnthropic(ctx, rp, model, messages, tools, onDelta)
+		return s.callAnthropic(callCtx, rp, model, messages, tools, onDelta)
 	case "gemini":
-		return s.callGemini(ctx, rp, model, messages, tools, onDelta)
+		return s.callGemini(callCtx, rp, model, messages, tools, onDelta)
 	default:
-		return s.callOpenAICompat(ctx, rp, model, messages, tools, onDelta)
+		return s.callOpenAICompat(callCtx, rp, model, messages, tools, onDelta)
 	}
-}
-
-func (s *AIService) callOpenAICompat(
-	ctx context.Context,
-	rp *rawProvider,
-	model string,
-	messages []LLMMessage,
-	tools []LLMToolDef,
-	onDelta func(string) error,
-) (*LLMResponse, error) {
-	endpoint := rp.BaseURL + "/chat/completions"
-	if !strings.HasSuffix(rp.BaseURL, "/v1") && !strings.Contains(rp.BaseURL, "/v1/") && !strings.Contains(rp.BaseURL, "/compatible-mode/") {
-		endpoint = rp.BaseURL + "/v1/chat/completions"
-	}
-
-	var apiMsgs []map[string]any
-	for _, m := range messages {
-		msgMap := map[string]any{
-			"role":    m.Role,
-			"content": m.Content,
-		}
-		if len(m.ToolCalls) > 0 {
-			var tcs []map[string]any
-			for _, tc := range m.ToolCalls {
-				argsBytes, _ := json.Marshal(tc.Arguments)
-				tcs = append(tcs, map[string]any{
-					"id":   tc.ID,
-					"type": "function",
-					"function": map[string]any{
-						"name":      tc.Name,
-						"arguments": string(argsBytes),
-					},
-				})
-			}
-			msgMap["tool_calls"] = tcs
-		}
-		if m.ToolCallID != "" {
-			msgMap["tool_call_id"] = m.ToolCallID
-		}
-		apiMsgs = append(apiMsgs, msgMap)
-	}
-
-	payload := map[string]any{
-		"model":    model,
-		"messages": apiMsgs,
-		"stream":   onDelta != nil,
-	}
-	if len(tools) > 0 {
-		var toolDefs []map[string]any
-		for _, t := range tools {
-			toolDefs = append(toolDefs, map[string]any{
-				"type": "function",
-				"function": map[string]any{
-					"name":        t.Name,
-					"description": t.Description,
-					"parameters":  t.Parameters,
-				},
-			})
-		}
-		payload["tools"] = toolDefs
-	}
-
-	bodyBytes, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if rp.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+rp.APIKey)
-	}
-
-	resp, err := s.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode >= 300 {
-		errBody, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("OpenAI API error (%d): %s", resp.StatusCode, string(errBody))
-	}
-
-	if onDelta == nil {
-		raw, err := io.ReadAll(resp.Body)
-		if err != nil {
-			return nil, err
-		}
-		var parsed struct {
-			Choices []struct {
-				Message struct {
-					Content   string `json:"content"`
-					ToolCalls []struct {
-						ID       string `json:"id"`
-						Function struct {
-							Name      string `json:"name"`
-							Arguments string `json:"arguments"`
-						} `json:"function"`
-					} `json:"tool_calls"`
-				} `json:"message"`
-			} `json:"choices"`
-		}
-		if err := json.Unmarshal(raw, &parsed); err != nil {
-			return nil, err
-		}
-		if len(parsed.Choices) == 0 {
-			return &LLMResponse{}, nil
-		}
-		res := &LLMResponse{Content: parsed.Choices[0].Message.Content}
-		for _, tc := range parsed.Choices[0].Message.ToolCalls {
-			args := map[string]any{}
-			_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
-			res.ToolCalls = append(res.ToolCalls, LLMToolCall{
-				ID:        tc.ID,
-				Name:      tc.Function.Name,
-				Arguments: args,
-				RawArgs:   tc.Function.Arguments,
-			})
-		}
-		return res, nil
-	}
-
-	// Streaming SSE parse (also aggregates streamed tool_calls cleanly)
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
-	var contentBuf strings.Builder
-	toolMap := make(map[int]*LLMToolCall)
-	var toolOrder []int
-
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if data == "" || data == "[DONE]" {
-			continue
-		}
-		var chunk struct {
-			Choices []struct {
-				Delta struct {
-					Content   string `json:"content"`
-					ToolCalls []struct {
-						Index    int    `json:"index"`
-						ID       string `json:"id"`
-						Function struct {
-							Name      string `json:"name"`
-							Arguments string `json:"arguments"`
-						} `json:"function"`
-					} `json:"tool_calls"`
-				} `json:"delta"`
-			} `json:"choices"`
-		}
-		if err := json.Unmarshal([]byte(data), &chunk); err != nil || len(chunk.Choices) == 0 {
-			continue
-		}
-		delta := chunk.Choices[0].Delta
-		if delta.Content != "" {
-			contentBuf.WriteString(delta.Content)
-			if err := onDelta(delta.Content); err != nil {
-				return nil, err
-			}
-		}
-		for _, tc := range delta.ToolCalls {
-			entry, exists := toolMap[tc.Index]
-			if !exists {
-				entry = &LLMToolCall{ID: tc.ID, Name: tc.Function.Name}
-				toolMap[tc.Index] = entry
-				toolOrder = append(toolOrder, tc.Index)
-			}
-			if tc.ID != "" {
-				entry.ID = tc.ID
-			}
-			if tc.Function.Name != "" {
-				entry.Name = tc.Function.Name
-			}
-			entry.RawArgs += tc.Function.Arguments
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, err
-	}
-
-	res := &LLMResponse{Content: contentBuf.String()}
-	for _, idx := range toolOrder {
-		tc := toolMap[idx]
-		if tc.ID == "" {
-			tc.ID = uuid.NewString()
-		}
-		args := map[string]any{}
-		_ = json.Unmarshal([]byte(tc.RawArgs), &args)
-		tc.Arguments = args
-		res.ToolCalls = append(res.ToolCalls, *tc)
-	}
-	return res, nil
-}
-
-func (s *AIService) callAnthropic(
-	ctx context.Context,
-	rp *rawProvider,
-	model string,
-	messages []LLMMessage,
-	tools []LLMToolDef,
-	onDelta func(string) error,
-) (*LLMResponse, error) {
-	endpoint := rp.BaseURL + "/v1/messages"
-	if strings.HasSuffix(rp.BaseURL, "/v1") {
-		endpoint = rp.BaseURL + "/messages"
-	}
-
-	var sysText string
-	var apiMsgs []map[string]any
-	for _, m := range messages {
-		if m.Role == "system" {
-			if sysText != "" {
-				sysText += "\n"
-			}
-			sysText += m.Content
-			continue
-		}
-		if m.Role == "tool" {
-			apiMsgs = append(apiMsgs, map[string]any{
-				"role": "user",
-				"content": []map[string]any{{
-					"type":        "tool_result",
-					"tool_use_id": m.ToolCallID,
-					"content":     m.Content,
-				}},
-			})
-			continue
-		}
-		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
-			var blocks []map[string]any
-			if m.Content != "" {
-				blocks = append(blocks, map[string]any{"type": "text", "text": m.Content})
-			}
-			for _, tc := range m.ToolCalls {
-				blocks = append(blocks, map[string]any{
-					"type":  "tool_use",
-					"id":    tc.ID,
-					"name":  tc.Name,
-					"input": tc.Arguments,
-				})
-			}
-			apiMsgs = append(apiMsgs, map[string]any{"role": "assistant", "content": blocks})
-			continue
-		}
-		apiMsgs = append(apiMsgs, map[string]any{"role": m.Role, "content": m.Content})
-	}
-
-	payload := map[string]any{
-		"model":      model,
-		"max_tokens": 4096,
-		"messages":   apiMsgs,
-		"stream":     onDelta != nil,
-	}
-	if sysText != "" {
-		payload["system"] = sysText
-	}
-	if len(tools) > 0 {
-		var toolDefs []map[string]any
-		for _, t := range tools {
-			toolDefs = append(toolDefs, map[string]any{
-				"name":         t.Name,
-				"description":  t.Description,
-				"input_schema": t.Parameters,
-			})
-		}
-		payload["tools"] = toolDefs
-	}
-
-	bodyBytes, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("x-api-key", rp.APIKey)
-	req.Header.Set("anthropic-version", "2023-06-01")
-
-	resp, err := s.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode >= 300 {
-		errBody, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("Anthropic API error (%d): %s", resp.StatusCode, string(errBody))
-	}
-
-	if onDelta == nil {
-		raw, _ := io.ReadAll(resp.Body)
-		var parsed struct {
-			Content []struct {
-				Type  string         `json:"type"`
-				Text  string         `json:"text"`
-				ID    string         `json:"id"`
-				Name  string         `json:"name"`
-				Input map[string]any `json:"input"`
-			} `json:"content"`
-		}
-		if err := json.Unmarshal(raw, &parsed); err != nil {
-			return nil, err
-		}
-		res := &LLMResponse{}
-		var textBuf strings.Builder
-		for _, b := range parsed.Content {
-			switch b.Type {
-			case "text":
-				textBuf.WriteString(b.Text)
-			case "tool_use":
-				res.ToolCalls = append(res.ToolCalls, LLMToolCall{
-					ID:        b.ID,
-					Name:      b.Name,
-					Arguments: b.Input,
-				})
-			}
-		}
-		res.Content = textBuf.String()
-		return res, nil
-	}
-
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
-	var textBuf strings.Builder
-	activeTools := make(map[int]*LLMToolCall)
-	var toolOrder []int
-
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		var evt struct {
-			Type         string `json:"type"`
-			Index        int    `json:"index"`
-			ContentBlock struct {
-				Type string `json:"type"`
-				ID   string `json:"id"`
-				Name string `json:"name"`
-			} `json:"content_block"`
-			Delta struct {
-				Type        string `json:"type"`
-				Text        string `json:"text"`
-				PartialJSON string `json:"partial_json"`
-			} `json:"delta"`
-		}
-		if err := json.Unmarshal([]byte(data), &evt); err != nil {
-			continue
-		}
-		switch evt.Type {
-		case "content_block_start":
-			if evt.ContentBlock.Type == "tool_use" {
-				activeTools[evt.Index] = &LLMToolCall{
-					ID:   evt.ContentBlock.ID,
-					Name: evt.ContentBlock.Name,
-				}
-				toolOrder = append(toolOrder, evt.Index)
-			}
-		case "content_block_delta":
-			if evt.Delta.Type == "text_delta" && evt.Delta.Text != "" {
-				textBuf.WriteString(evt.Delta.Text)
-				if err := onDelta(evt.Delta.Text); err != nil {
-					return nil, err
-				}
-			} else if evt.Delta.Type == "input_json_delta" {
-				if tc, ok := activeTools[evt.Index]; ok {
-					tc.RawArgs += evt.Delta.PartialJSON
-				}
-			}
-		}
-	}
-	res := &LLMResponse{Content: textBuf.String()}
-	for _, idx := range toolOrder {
-		tc := activeTools[idx]
-		args := map[string]any{}
-		_ = json.Unmarshal([]byte(tc.RawArgs), &args)
-		tc.Arguments = args
-		res.ToolCalls = append(res.ToolCalls, *tc)
-	}
-	return res, scanner.Err()
-}
-
-func (s *AIService) callGemini(
-	ctx context.Context,
-	rp *rawProvider,
-	model string,
-	messages []LLMMessage,
-	tools []LLMToolDef,
-	onDelta func(string) error,
-) (*LLMResponse, error) {
-	action := "generateContent"
-	if onDelta != nil {
-		action = "streamGenerateContent?alt=sse&"
-	} else {
-		action = "generateContent?"
-	}
-	endpoint := fmt.Sprintf("%s/v1beta/models/%s:%skey=%s", rp.BaseURL, model, action, rp.APIKey)
-
-	var sysParts []map[string]string
-	var contents []map[string]any
-	for _, m := range messages {
-		if m.Role == "system" {
-			sysParts = append(sysParts, map[string]string{"text": m.Content})
-			continue
-		}
-		role := "user"
-		if m.Role == "assistant" {
-			role = "model"
-		}
-		if m.Role == "tool" {
-			contents = append(contents, map[string]any{
-				"role": "user",
-				"parts": []map[string]any{{
-					"functionResponse": map[string]any{
-						"name":     m.ToolCallID,
-						"response": map[string]any{"result": m.Content},
-					},
-				}},
-			})
-			continue
-		}
-		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
-			var parts []map[string]any
-			if m.Content != "" {
-				parts = append(parts, map[string]any{"text": m.Content})
-			}
-			for _, tc := range m.ToolCalls {
-				parts = append(parts, map[string]any{
-					"functionCall": map[string]any{
-						"name": tc.Name,
-						"args": tc.Arguments,
-					},
-				})
-			}
-			contents = append(contents, map[string]any{"role": "model", "parts": parts})
-			continue
-		}
-		contents = append(contents, map[string]any{
-			"role":  role,
-			"parts": []map[string]string{{"text": m.Content}},
-		})
-	}
-
-	payload := map[string]any{
-		"contents": contents,
-	}
-	if len(sysParts) > 0 {
-		payload["systemInstruction"] = map[string]any{"parts": sysParts}
-	}
-	if len(tools) > 0 {
-		var funcDecls []map[string]any
-		for _, t := range tools {
-			funcDecls = append(funcDecls, map[string]any{
-				"name":        t.Name,
-				"description": t.Description,
-				"parameters":  t.Parameters,
-			})
-		}
-		payload["tools"] = []map[string]any{{"functionDeclarations": funcDecls}}
-	}
-
-	bodyBytes, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := s.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode >= 300 {
-		errBody, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("Gemini API error (%d): %s", resp.StatusCode, string(errBody))
-	}
-
-	parseGeminiParts := func(raw []byte, emit bool) (string, []LLMToolCall, error) {
-		var parsed struct {
-			Candidates []struct {
-				Content struct {
-					Parts []struct {
-						Text         string `json:"text"`
-						FunctionCall *struct {
-							Name string         `json:"name"`
-							Args map[string]any `json:"args"`
-						} `json:"functionCall"`
-					} `json:"parts"`
-				} `json:"content"`
-			} `json:"candidates"`
-		}
-		if err := json.Unmarshal(raw, &parsed); err != nil || len(parsed.Candidates) == 0 {
-			return "", nil, nil
-		}
-		var txt strings.Builder
-		var calls []LLMToolCall
-		for _, pt := range parsed.Candidates[0].Content.Parts {
-			if pt.Text != "" {
-				txt.WriteString(pt.Text)
-				if emit && onDelta != nil {
-					if err := onDelta(pt.Text); err != nil {
-						return "", nil, err
-					}
-				}
-			}
-			if pt.FunctionCall != nil {
-				calls = append(calls, LLMToolCall{
-					ID:        pt.FunctionCall.Name,
-					Name:      pt.FunctionCall.Name,
-					Arguments: pt.FunctionCall.Args,
-				})
-			}
-		}
-		return txt.String(), calls, nil
-	}
-
-	if onDelta == nil {
-		raw, _ := io.ReadAll(resp.Body)
-		txt, calls, err := parseGeminiParts(raw, false)
-		if err != nil {
-			return nil, err
-		}
-		return &LLMResponse{Content: txt, ToolCalls: calls}, nil
-	}
-
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
-	var full strings.Builder
-	var allCalls []LLMToolCall
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		txt, calls, err := parseGeminiParts([]byte(data), true)
-		if err != nil {
-			return nil, err
-		}
-		full.WriteString(txt)
-		allCalls = append(allCalls, calls...)
-	}
-	return &LLMResponse{Content: full.String(), ToolCalls: allCalls}, scanner.Err()
 }
 
 // Prompt Templates CRUD

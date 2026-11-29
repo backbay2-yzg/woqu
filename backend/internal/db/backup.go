@@ -9,15 +9,29 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
+)
+
+const (
+	maxBackupEntryBytes int64 = 512 * 1024 * 1024
+	maxBackupTotalBytes int64 = 512 * 1024 * 1024
 )
 
 // CreateBackupZip creates a hot consistent backup of the SQLite database via VACUUM INTO
 // together with the uploads directory, streaming the result as a zip archive.
 func CreateBackupZip(store *Store, dataDir string, w io.Writer) error {
+	if store == nil {
+		return errors.New("database store is nil")
+	}
+	conn, release, err := store.AcquireRead()
+	if err != nil {
+		return err
+	}
 	tmpFile, err := os.CreateTemp("", "woqu-backup-*.db")
 	if err != nil {
+		release()
 		return err
 	}
 	tmpPath := tmpFile.Name()
@@ -26,8 +40,10 @@ func CreateBackupZip(store *Store, dataDir string, w io.Writer) error {
 	defer os.Remove(tmpPath)
 
 	escaped := strings.ReplaceAll(tmpPath, `'`, `''`)
-	if _, err := store.DB().Exec(fmt.Sprintf("VACUUM INTO '%s';", escaped)); err != nil {
-		return fmt.Errorf("vacuum into backup failed: %w", err)
+	_, vacuumErr := conn.Exec(fmt.Sprintf("VACUUM INTO '%s';", escaped))
+	release()
+	if vacuumErr != nil {
+		return fmt.Errorf("vacuum into backup failed: %w", vacuumErr)
 	}
 
 	zw := zip.NewWriter(w)
@@ -50,14 +66,18 @@ func CreateBackupZip(store *Store, dataDir string, w io.Writer) error {
 
 	uploadsDir := filepath.Join(dataDir, "uploads")
 	if info, err := os.Stat(uploadsDir); err == nil && info.IsDir() {
-		err = filepath.WalkDir(uploadsDir, func(path string, d fs.DirEntry, walkErr error) error {
+		err = filepath.WalkDir(uploadsDir, func(p string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
 			}
-			if d.IsDir() {
+			if d.IsDir() || d.Type()&os.ModeSymlink != 0 {
 				return nil
 			}
-			rel, err := filepath.Rel(uploadsDir, path)
+			// Double-check via Lstat to avoid following symlinks
+			if linfo, lerr := os.Lstat(p); lerr != nil || linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+				return nil
+			}
+			rel, err := filepath.Rel(uploadsDir, p)
 			if err != nil {
 				return err
 			}
@@ -66,7 +86,7 @@ func CreateBackupZip(store *Store, dataDir string, w io.Writer) error {
 			if err != nil {
 				return err
 			}
-			f, err := os.Open(path)
+			f, err := os.Open(p)
 			if err != nil {
 				return err
 			}
@@ -82,8 +102,41 @@ func CreateBackupZip(store *Store, dataDir string, w io.Writer) error {
 	return zw.Close()
 }
 
+func safeBackupZipPath(rawName string) (string, error) {
+	slash := strings.ReplaceAll(rawName, "\\", "/")
+	if strings.HasPrefix(slash, "/") {
+		return "", errors.New("unsafe zip entry path detected")
+	}
+	cleaned := path.Clean(slash)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.Contains(cleaned, "/../") {
+		return "", errors.New("unsafe zip entry path detected")
+	}
+	local := filepath.FromSlash(cleaned)
+	if !filepath.IsLocal(local) {
+		return "", errors.New("unsafe zip entry path detected")
+	}
+	return cleaned, nil
+}
+
+// RestoreBackupZipFile streams a backup zip directly from disk without buffering the archive in RAM.
+func RestoreBackupZipFile(store *Store, dataDir string, zipPath string) error {
+	f, err := os.Open(zipPath)
+	if err != nil {
+		return fmt.Errorf("failed to open backup archive: %w", err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("failed to stat backup archive: %w", err)
+	}
+	return RestoreBackupZip(store, dataDir, f, info.Size())
+}
+
 // RestoreBackupZip validates and restores a full backup zip into dataDir, hot-swapping the active Store.
 func RestoreBackupZip(store *Store, dataDir string, r io.ReaderAt, size int64) error {
+	if store == nil {
+		return errors.New("database store is nil")
+	}
 	zr, err := zip.NewReader(r, size)
 	if err != nil {
 		return fmt.Errorf("invalid zip archive: %w", err)
@@ -96,18 +149,19 @@ func RestoreBackupZip(store *Store, dataDir string, r io.ReaderAt, size int64) e
 	defer os.RemoveAll(stagingDir)
 
 	var foundDB bool
+	var totalWritten int64
 	stagingUploads := filepath.Join(stagingDir, "uploads")
 	if err := os.MkdirAll(stagingUploads, 0o755); err != nil {
 		return err
 	}
 
 	for _, f := range zr.File {
-		if f.FileInfo().IsDir() {
+		if f.FileInfo().IsDir() || f.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
-		cleanName := filepath.ToSlash(filepath.Clean(f.Name))
-		if strings.HasPrefix(cleanName, "../") || strings.Contains(cleanName, "/../") || filepath.IsAbs(cleanName) {
-			return errors.New("unsafe zip entry path detected")
+		cleanName, err := safeBackupZipPath(f.Name)
+		if err != nil {
+			return err
 		}
 
 		var destPath string
@@ -116,7 +170,15 @@ func RestoreBackupZip(store *Store, dataDir string, r io.ReaderAt, size int64) e
 			foundDB = true
 		} else if strings.HasPrefix(cleanName, "uploads/") {
 			rel := strings.TrimPrefix(cleanName, "uploads/")
-			destPath = filepath.Join(stagingUploads, filepath.FromSlash(rel))
+			relFS := filepath.FromSlash(rel)
+			if relFS == "" || !filepath.IsLocal(relFS) {
+				return errors.New("unsafe zip entry path detected")
+			}
+			destPath = filepath.Join(stagingUploads, relFS)
+			relCheck, relErr := filepath.Rel(stagingUploads, destPath)
+			if relErr != nil || strings.HasPrefix(relCheck, "..") || filepath.IsAbs(relCheck) {
+				return errors.New("unsafe zip entry path detected")
+			}
 		} else {
 			continue
 		}
@@ -133,12 +195,21 @@ func RestoreBackupZip(store *Store, dataDir string, r io.ReaderAt, size int64) e
 			_ = rc.Close()
 			return err
 		}
-		_, copyErr := io.Copy(out, io.LimitReader(rc, 512*1024*1024))
+		remaining := maxBackupTotalBytes - totalWritten
+		entryLimit := maxBackupEntryBytes
+		if remaining < entryLimit {
+			entryLimit = remaining
+		}
+		written, copyErr := io.Copy(out, io.LimitReader(rc, entryLimit+1))
 		_ = out.Close()
 		_ = rc.Close()
 		if copyErr != nil {
 			return copyErr
 		}
+		if written > entryLimit {
+			return errors.New("backup archive exceeds maximum allowed extracted size")
+		}
+		totalWritten += written
 	}
 
 	if !foundDB {
@@ -151,27 +222,71 @@ func RestoreBackupZip(store *Store, dataDir string, r io.ReaderAt, size int64) e
 	}
 
 	return store.WithWriteLock(func(currentDB **sql.DB) error {
-		if *currentDB != nil {
-			_ = (*currentDB).Close()
-			*currentDB = nil
-		}
+		store.closeAllLocked()
 
 		dbPath := store.DBPath()
+		targetUploads := filepath.Join(dataDir, "uploads")
+		rollbackDB := dbPath + ".pre-restore"
+		rollbackUploads := targetUploads + ".pre-restore"
+		_ = os.Remove(rollbackDB)
+		_ = os.RemoveAll(rollbackUploads)
+
 		_ = os.Remove(dbPath + "-wal")
 		_ = os.Remove(dbPath + "-shm")
-		_ = os.Remove(dbPath)
+
+		hasOldDB := false
+		if _, err := os.Stat(dbPath); err == nil {
+			if err := os.Rename(dbPath, rollbackDB); err != nil {
+				_ = store.Reopen()
+				return err
+			}
+			hasOldDB = true
+		}
+		hasOldUploads := false
+		if _, err := os.Stat(targetUploads); err == nil {
+			if err := os.Rename(targetUploads, rollbackUploads); err != nil {
+				if hasOldDB {
+					_ = os.Rename(rollbackDB, dbPath)
+				}
+				_ = store.Reopen()
+				return err
+			}
+			hasOldUploads = true
+		}
+
+		rollback := func(cause error) error {
+			store.closeAllLocked()
+			_ = os.Remove(dbPath + "-wal")
+			_ = os.Remove(dbPath + "-shm")
+			_ = os.Remove(dbPath)
+			_ = os.RemoveAll(targetUploads)
+			if hasOldDB {
+				_ = os.Rename(rollbackDB, dbPath)
+			}
+			if hasOldUploads {
+				_ = os.Rename(rollbackUploads, targetUploads)
+			}
+			_ = store.Reopen()
+			return cause
+		}
 
 		if err := copyFile(stagedDBPath, dbPath); err != nil {
-			return err
+			return rollback(err)
 		}
-
-		targetUploads := filepath.Join(dataDir, "uploads")
-		_ = os.RemoveAll(targetUploads)
 		if err := copyDir(stagingUploads, targetUploads); err != nil {
-			return err
+			return rollback(err)
+		}
+		if err := store.Reopen(); err != nil {
+			return rollback(err)
 		}
 
-		return store.Reopen()
+		if hasOldDB {
+			_ = os.Remove(rollbackDB)
+		}
+		if hasOldUploads {
+			_ = os.RemoveAll(rollbackUploads)
+		}
+		return nil
 	})
 }
 
@@ -186,11 +301,22 @@ func validateSQLiteFile(path string) error {
 	if err != nil || !bytes.Equal(header, []byte("SQLite format 3\x00")) {
 		return errors.New("invalid SQLite database file in backup")
 	}
-	conn, err := openConn(path)
+	conn, err := sql.Open("sqlite", path)
 	if err != nil {
 		return fmt.Errorf("failed to open restored db: %w", err)
 	}
 	defer conn.Close()
+	var check string
+	if err := conn.QueryRow("PRAGMA quick_check;").Scan(&check); err != nil || strings.ToLower(check) != "ok" {
+		return fmt.Errorf("restored db failed integrity check: %v %s", err, check)
+	}
+	ver, err := SchemaVersion(conn)
+	if err != nil {
+		return fmt.Errorf("failed to inspect restored db schema version: %w", err)
+	}
+	if ver > LatestSchemaVersion {
+		return fmt.Errorf("backup database schema version %d is newer than supported version %d", ver, LatestSchemaVersion)
+	}
 	var count int
 	if err := conn.QueryRow("SELECT count(*) FROM pages").Scan(&count); err != nil {
 		return fmt.Errorf("restored db missing core schema: %w", err)

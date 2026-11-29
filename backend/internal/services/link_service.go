@@ -93,8 +93,6 @@ func (s *LinkService) GetGraph() (models.GraphData, error) {
 	if err != nil {
 		return models.GraphData{}, err
 	}
-	defer nodeRows.Close()
-
 	nodeMap := make(map[string]*models.GraphNode)
 	var nodes []models.GraphNode
 	for nodeRows.Next() {
@@ -102,6 +100,7 @@ func (s *LinkService) GetGraph() (models.GraphData, error) {
 		var isDB int
 		var tagsStr string
 		if err := nodeRows.Scan(&n.ID, &n.Title, &n.Icon, &isDB, &tagsStr); err != nil {
+			_ = nodeRows.Close()
 			return models.GraphData{}, err
 		}
 		n.IsDatabase = isDB == 1
@@ -111,6 +110,7 @@ func (s *LinkService) GetGraph() (models.GraphData, error) {
 		}
 		nodes = append(nodes, n)
 	}
+	_ = nodeRows.Close()
 	for i := range nodes {
 		nodeMap[nodes[i].ID] = &nodes[i]
 	}

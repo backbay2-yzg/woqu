@@ -5,13 +5,23 @@ import (
 	"net/http"
 	"strings"
 
+	"woqu/backend/internal/config"
 	"woqu/backend/internal/services"
 )
 
 const AuthCookieName = "woqu_token"
 
+// ExtractBearerToken extracts a Bearer token from the Authorization header case-insensitively.
+func ExtractBearerToken(r *http.Request) string {
+	authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(authHeader) >= 7 && strings.EqualFold(authHeader[:7], "Bearer ") {
+		return strings.TrimSpace(authHeader[7:])
+	}
+	return ""
+}
+
 // AuthMiddleware protects API routes unless local_no_auth mode is active.
-func AuthMiddleware(authSvc *services.AuthService, jwtSecret []byte) func(http.Handler) http.Handler {
+func AuthMiddleware(authSvc *services.AuthService) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if authSvc.IsLocalNoAuth() {
@@ -19,18 +29,17 @@ func AuthMiddleware(authSvc *services.AuthService, jwtSecret []byte) func(http.H
 				return
 			}
 
-			tokenStr := ""
-			if c, err := r.Cookie(AuthCookieName); err == nil {
-				tokenStr = c.Value
+			authenticated := false
+			if c, err := r.Cookie(AuthCookieName); err == nil && c.Value != "" {
+				authenticated = authSvc.ValidateToken(c.Value)
 			}
-			if tokenStr == "" {
-				authHeader := r.Header.Get("Authorization")
-				if strings.HasPrefix(authHeader, "Bearer ") {
-					tokenStr = strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
+			if !authenticated {
+				if bearer := ExtractBearerToken(r); bearer != "" {
+					authenticated = authSvc.ValidateToken(bearer)
 				}
 			}
 
-			if tokenStr == "" || !authSvc.VerifySessionToken(tokenStr) {
+			if !authenticated {
 				w.Header().Set("Content-Type", "application/json; charset=utf-8")
 				w.WriteHeader(http.StatusUnauthorized)
 				_ = json.NewEncoder(w).Encode(map[string]string{
@@ -44,15 +53,13 @@ func AuthMiddleware(authSvc *services.AuthService, jwtSecret []byte) func(http.H
 	}
 }
 
-// CORSMiddleware allows frontend dev server requests when DevMode is enabled.
-func CORSMiddleware(devMode bool) func(http.Handler) http.Handler {
+// CORSMiddleware allows configured WOQU_ALLOWED_ORIGINS and localhost origins in DevMode.
+func CORSMiddleware(cfg *config.Config) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if devMode {
-				origin := r.Header.Get("Origin")
-				if origin == "" {
-					origin = "http://localhost:5173"
-				}
+			origin := r.Header.Get("Origin")
+			if origin != "" && cfg != nil && cfg.IsAllowedOrigin(origin) {
+				w.Header().Add("Vary", "Origin")
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Set("Access-Control-Allow-Credentials", "true")
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
@@ -61,6 +68,9 @@ func CORSMiddleware(devMode bool) func(http.Handler) http.Handler {
 					w.WriteHeader(http.StatusNoContent)
 					return
 				}
+			} else if cfg != nil && cfg.DevMode && r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
 			}
 			next.ServeHTTP(w, r)
 		})

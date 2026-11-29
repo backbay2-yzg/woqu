@@ -3,7 +3,9 @@ package services
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
+	"unicode"
 )
 
 // TipTapNode represents a generic ProseMirror/TipTap JSON node.
@@ -207,8 +209,11 @@ func ExtractChunks(title string, raw json.RawMessage) []ExtractedChunk {
 		if child.Type == "heading" {
 			flush()
 			lvl := 1
-			if l, ok := child.Attrs["level"].(float64); ok && l >= 1 && l <= 3 {
+			if l, ok := child.Attrs["level"].(float64); ok && l >= 1 {
 				lvl = int(l)
+				if lvl > 3 {
+					lvl = 3
+				}
 			}
 			hText := strings.TrimSpace(nodePlainText(child))
 			headingStack[lvl-1] = hText
@@ -358,7 +363,7 @@ func nodeToMarkdown(n TipTapNode, indent int) string {
 		return b.String()
 	case "codeBlock":
 		lang := getStrAttr(n.Attrs, "language")
-		code := inlineToMarkdown(n.Content)
+		code := collectTipTapText(n.Content)
 		return fmt.Sprintf("```%s\n%s\n```\n\n", lang, code)
 	case "mathBlock":
 		return fmt.Sprintf("$$\n%s\n$$\n\n", getStrAttr(n.Attrs, "latex"))
@@ -475,6 +480,7 @@ func inlineToMarkdown(nodes []TipTapNode) string {
 
 // MarkdownToTipTap converts plain Markdown text into a TipTap document JSON byte slice.
 func MarkdownToTipTap(md string) json.RawMessage {
+	md = strings.TrimPrefix(md, "\ufeff")
 	lines := strings.Split(strings.ReplaceAll(md, "\r\n", "\n"), "\n")
 	var blocks []TipTapNode
 
@@ -529,6 +535,15 @@ func MarkdownToTipTap(md string) json.RawMessage {
 				Attrs: map[string]any{"latex": strings.Join(mathLines, "\n")},
 			})
 			continue
+		}
+
+		// HTML <details><summary>...</summary>...</details> -> toggle node
+		if isDetailsOpenLine(trimmed) {
+			if toggleNode, nextIdx, ok := parseDetailsBlock(lines, i); ok {
+				blocks = append(blocks, toggleNode)
+				i = nextIdx
+				continue
+			}
 		}
 
 		// Horizontal rule
@@ -649,16 +664,20 @@ func MarkdownToTipTap(md string) json.RawMessage {
 			mid := strings.Index(trimmed, "](")
 			alt := trimmed[2:mid]
 			src := trimmed[mid+2 : len(trimmed)-1]
-			blocks = append(blocks, TipTapNode{
-				Type:  "image",
-				Attrs: map[string]any{"src": src, "alt": alt},
-			})
-			i++
-			continue
+			if !strings.ContainsAny(alt, "[]\n") && !strings.ContainsAny(src, ")\n") {
+				if safeSrc := SanitizeSafeURL(src, true); safeSrc != "" {
+					blocks = append(blocks, TipTapNode{
+						Type:  "image",
+						Attrs: map[string]any{"src": safeSrc, "alt": alt},
+					})
+					i++
+					continue
+				}
+			}
 		}
 
 		// Pipe table
-		if strings.HasPrefix(trimmed, "|") && strings.HasSuffix(trimmed, "|") && i+1 < len(lines) && strings.Contains(lines[i+1], "---") {
+		if strings.HasPrefix(trimmed, "|") && strings.HasSuffix(trimmed, "|") && i+1 < len(lines) && isMarkdownTableSep(lines[i+1]) {
 			var rows []TipTapNode
 			headerCells := splitPipeRow(trimmed)
 			var headerNodes []TipTapNode
@@ -710,7 +729,7 @@ func parseInlineMarkdown(s string) []TipTapNode {
 	if s == "" {
 		return nil
 	}
-	// Lightweight inline parser for **bold**, `code`, and [text](url)
+	// Lightweight inline parser for `code`, **bold**, *italic*, ~~strike~~, $math$, and [text](url)
 	var nodes []TipTapNode
 	rest := s
 	for len(rest) > 0 {
@@ -729,7 +748,7 @@ func parseInlineMarkdown(s string) []TipTapNode {
 				continue
 			}
 		}
-		// Bold **...**
+		// Bold **...** (checked before *italic* to avoid collision)
 		if strings.HasPrefix(rest, "**") {
 			if end := strings.Index(rest[2:], "**"); end >= 0 {
 				boldText := rest[2 : 2+end]
@@ -744,35 +763,247 @@ func parseInlineMarkdown(s string) []TipTapNode {
 				continue
 			}
 		}
+		// Strikethrough ~~...~~
+		if strings.HasPrefix(rest, "~~") {
+			if end := strings.Index(rest[2:], "~~"); end > 0 {
+				strikeText := rest[2 : 2+end]
+				nodes = append(nodes, TipTapNode{
+					Type:  "text",
+					Text:  strikeText,
+					Marks: []TipTapMark{{Type: "strike"}},
+				})
+				rest = rest[4+end:]
+				continue
+			}
+		}
+		// Italic *...* (avoiding **bold** collision and spaced multiplication)
+		if strings.HasPrefix(rest, "*") && !strings.HasPrefix(rest, "**") && len(rest) > 2 && rest[1] != ' ' && rest[1] != '\t' {
+			if end := findClosingSingleStar(rest[1:]); end > 0 {
+				italicText := rest[1 : 1+end]
+				nodes = append(nodes, TipTapNode{
+					Type:  "text",
+					Text:  italicText,
+					Marks: []TipTapMark{{Type: "italic"}},
+				})
+				rest = rest[2+end:]
+				continue
+			}
+		}
+		// Inline math $...$
+		if strings.HasPrefix(rest, "$") && !strings.HasPrefix(rest, "$$") && len(rest) > 2 && rest[1] != ' ' && rest[1] != '\t' {
+			if end := findClosingInlineMath(rest[1:]); end > 0 {
+				latex := rest[1 : 1+end]
+				nodes = append(nodes, TipTapNode{
+					Type:  "mathInline",
+					Attrs: map[string]any{"latex": latex},
+				})
+				rest = rest[2+end:]
+				continue
+			}
+		}
 		// Link [text](url)
 		if strings.HasPrefix(rest, "[") {
 			if mid := strings.Index(rest, "]("); mid > 1 {
-				if end := strings.Index(rest[mid+2:], ")"); end >= 0 {
-					lbl := rest[1:mid]
-					href := rest[mid+2 : mid+2+end]
-					if lbl != "" {
-						nodes = append(nodes, TipTapNode{
-							Type:  "text",
-							Text:  lbl,
-							Marks: []TipTapMark{{Type: "link", Attrs: map[string]any{"href": href}}},
-						})
+				lbl := rest[1:mid]
+				if !strings.ContainsAny(lbl, "[]\n") {
+					if end := findClosingParen(rest[mid+2:]); end >= 0 {
+						href := rest[mid+2 : mid+2+end]
+						if lbl != "" {
+							if safeHref := SanitizeSafeURL(href, false); safeHref != "" {
+								nodes = append(nodes, TipTapNode{
+									Type:  "text",
+									Text:  lbl,
+									Marks: []TipTapMark{{Type: "link", Attrs: map[string]any{"href": safeHref}}},
+								})
+							} else {
+								nodes = appendPlainTextNode(nodes, lbl)
+							}
+						}
+						rest = rest[mid+2+end+1:]
+						continue
 					}
-					rest = rest[mid+2+end+1:]
-					continue
 				}
 			}
 		}
 		// Find next special marker
 		next := len(rest)
-		for _, tok := range []string{"`", "**", "["} {
+		for _, tok := range []string{"`", "**", "*", "~~", "$", "["} {
 			if idx := strings.Index(rest[1:], tok); idx >= 0 && idx+1 < next {
 				next = idx + 1
 			}
 		}
-		nodes = append(nodes, TipTapNode{Type: "text", Text: rest[:next]})
+		nodes = appendPlainTextNode(nodes, rest[:next])
 		rest = rest[next:]
 	}
 	return nodes
+}
+
+func findClosingSingleStar(s string) int {
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\n' {
+			return -1
+		}
+		if s[i] == '*' {
+			if i+1 < len(s) && s[i+1] == '*' {
+				i++
+				continue
+			}
+			if i > 0 && s[i-1] != ' ' && s[i-1] != '\t' {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func findClosingInlineMath(s string) int {
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\n' {
+			return -1
+		}
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+			continue
+		}
+		if s[i] == '$' {
+			if i+1 < len(s) && s[i+1] == '$' {
+				return -1
+			}
+			if i > 0 && s[i-1] != ' ' && s[i-1] != '\t' {
+				return i
+			}
+			return -1
+		}
+	}
+	return -1
+}
+
+func isDetailsOpenLine(trimmed string) bool {
+	lower := strings.ToLower(trimmed)
+	if !strings.HasPrefix(lower, "<details") {
+		return false
+	}
+	if len(lower) == len("<details") {
+		return false
+	}
+	next := lower[len("<details")]
+	return next == '>' || next == ' ' || next == '\t'
+}
+
+func countDetailsOpenTags(lower string) int {
+	count := 0
+	rest := lower
+	for {
+		idx := strings.Index(rest, "<details")
+		if idx < 0 {
+			break
+		}
+		after := idx + len("<details")
+		if after < len(rest) && (rest[after] == '>' || rest[after] == ' ' || rest[after] == '\t') {
+			count++
+		}
+		rest = rest[after:]
+	}
+	return count
+}
+
+func parseDetailsBlock(lines []string, start int) (TipTapNode, int, bool) {
+	depth := 0
+	endIdx := -1
+	for j := start; j < len(lines); j++ {
+		lower := strings.ToLower(lines[j])
+		depth += countDetailsOpenTags(lower)
+		depth -= strings.Count(lower, "</details>")
+		if depth <= 0 {
+			endIdx = j
+			break
+		}
+	}
+	if endIdx < 0 {
+		return TipTapNode{}, start, false
+	}
+
+	rawBlock := strings.Join(lines[start:endIdx+1], "\n")
+	lowerBlock := strings.ToLower(rawBlock)
+	openStart := strings.Index(lowerBlock, "<details")
+	if openStart < 0 {
+		return TipTapNode{}, start, false
+	}
+	openEnd := strings.Index(rawBlock[openStart:], ">")
+	if openEnd < 0 {
+		return TipTapNode{}, start, false
+	}
+	closeStart := strings.LastIndex(lowerBlock, "</details>")
+	if closeStart < openStart+openEnd+1 {
+		return TipTapNode{}, start, false
+	}
+
+	inner := rawBlock[openStart+openEnd+1 : closeStart]
+	lowerInner := strings.ToLower(inner)
+	summary := ""
+	body := inner
+
+	if sumOpen := strings.Index(lowerInner, "<summary"); sumOpen >= 0 {
+		after := sumOpen + len("<summary")
+		if after < len(lowerInner) && (lowerInner[after] == '>' || lowerInner[after] == ' ' || lowerInner[after] == '\t') {
+			if sumGT := strings.Index(inner[sumOpen:], ">"); sumGT >= 0 {
+				contentStart := sumOpen + sumGT + 1
+				if sumCloseRel := strings.Index(lowerInner[contentStart:], "</summary>"); sumCloseRel >= 0 {
+					contentEnd := contentStart + sumCloseRel
+					summary = strings.TrimSpace(inner[contentStart:contentEnd])
+					body = inner[:sumOpen] + "\n" + inner[contentEnd+len("</summary>"):]
+				}
+			}
+		}
+	}
+
+	body = strings.TrimSpace(body)
+	var content []TipTapNode
+	if body == "" {
+		content = []TipTapNode{{Type: "paragraph"}}
+	} else {
+		innerDoc, err := ParseTipTapDoc(MarkdownToTipTap(body))
+		if err == nil && len(innerDoc.Content) > 0 {
+			content = innerDoc.Content
+		} else {
+			content = []TipTapNode{{Type: "paragraph"}}
+		}
+	}
+
+	return TipTapNode{
+		Type:    "toggle",
+		Attrs:   map[string]any{"summary": summary},
+		Content: content,
+	}, endIdx + 1, true
+}
+
+func appendPlainTextNode(nodes []TipTapNode, text string) []TipTapNode {
+	if text == "" {
+		return nodes
+	}
+	if n := len(nodes); n > 0 && nodes[n-1].Type == "text" && len(nodes[n-1].Marks) == 0 {
+		nodes[n-1].Text += text
+		return nodes
+	}
+	return append(nodes, TipTapNode{Type: "text", Text: text})
+}
+
+func findClosingParen(s string) int {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\n':
+			return -1
+		case '(':
+			depth++
+		case ')':
+			if depth == 0 {
+				return i
+			}
+			depth--
+		}
+	}
+	return -1
 }
 
 func splitPipeRow(line string) []string {
@@ -797,6 +1028,60 @@ func isAllDigits(s string) bool {
 		}
 	}
 	return true
+}
+
+func isMarkdownTableSep(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	return strings.HasPrefix(trimmed, "|") && strings.Contains(trimmed, "---")
+}
+
+func collectTipTapText(nodes []TipTapNode) string {
+	var b strings.Builder
+	for _, n := range nodes {
+		if n.Type == "text" {
+			b.WriteString(n.Text)
+		} else if n.Type == "hardBreak" {
+			b.WriteByte('\n')
+		} else if len(n.Content) > 0 {
+			b.WriteString(collectTipTapText(n.Content))
+		}
+	}
+	return b.String()
+}
+
+// SanitizeSafeURL validates a URL for links or images, rejecting javascript:/vbscript:/unsafe data: schemes.
+func SanitizeSafeURL(raw string, allowDataImage bool) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(raw))
+	if cleaned == "" {
+		return ""
+	}
+	lower := strings.ToLower(cleaned)
+	if allowDataImage && strings.HasPrefix(lower, "data:") {
+		for _, prefix := range []string{"data:image/png;", "data:image/jpeg;", "data:image/jpg;", "data:image/gif;", "data:image/webp;"} {
+			if strings.HasPrefix(lower, prefix) {
+				return cleaned
+			}
+		}
+		return ""
+	}
+	parsed, err := url.Parse(cleaned)
+	if err != nil {
+		return ""
+	}
+	if parsed.Scheme == "" {
+		return cleaned
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "http", "https", "mailto":
+		return cleaned
+	default:
+		return ""
+	}
 }
 
 func getStrAttr(attrs map[string]any, keys ...string) string {

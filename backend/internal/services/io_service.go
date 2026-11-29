@@ -10,11 +10,18 @@ import (
 	"html"
 	"io"
 	"net/url"
+	"os"
 	"path"
 	"regexp"
+	"sort"
 	"strings"
 
 	"woqu/backend/internal/models"
+)
+
+const (
+	maxNotionZipEntryBytes int64 = 32 << 20
+	maxNotionZipTotalBytes int64 = 256 << 20
 )
 
 type IOService struct {
@@ -41,6 +48,7 @@ type ImportSummary struct {
 	DatabasesCreated int      `json:"databases_created"`
 	AssetsImported   int      `json:"assets_imported"`
 	PageIDs          []string `json:"page_ids"`
+	Errors           []string `json:"errors,omitempty"`
 }
 
 func (s *IOService) ExportPageMarkdown(pageID string) (string, string, error) {
@@ -132,6 +140,9 @@ func (s *IOService) ExportPageHTML(pageID string) (string, string, error) {
   th { background: #f8fafc; font-weight: 600; }
   img { max-width: 100%%; border-radius: 8px; }
   hr { border: none; border-top: 1px solid #e2e8f0; margin: 1.8em 0; }
+  .math-block { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 12px 16px; margin: 1em 0; overflow-x: auto; font-family: ui-monospace, monospace; text-align: center; }
+  .columns { display: flex; gap: 20px; margin: 1em 0; align-items: flex-start; }
+  .column { flex: 1 1 0; min-width: 0; }
 </style>
 </head>
 <body>
@@ -192,15 +203,35 @@ func nodeToHTML(n TipTapNode) string {
 	case "toggle":
 		return fmt.Sprintf("<details><summary>%s</summary>%s</details>\n", html.EscapeString(getStrAttr(n.Attrs, "summary")), childrenToHTML(n.Content))
 	case "codeBlock":
-		return "<pre><code>" + html.EscapeString(inlineToMarkdown(n.Content)) + "</code></pre>\n"
+		return "<pre><code>" + html.EscapeString(collectTipTapText(n.Content)) + "</code></pre>\n"
+	case "mathBlock":
+		return fmt.Sprintf("<div class=\"math-block\"><code>%s</code></div>\n", html.EscapeString(getStrAttr(n.Attrs, "latex")))
+	case "columns":
+		return "<div class=\"columns\">\n" + childrenToHTML(n.Content) + "</div>\n"
+	case "column":
+		return "<div class=\"column\">\n" + childrenToHTML(n.Content) + "</div>\n"
 	case "horizontalRule":
 		return "<hr />\n"
 	case "image":
-		return fmt.Sprintf("<p><img src=\"%s\" alt=\"%s\" /></p>\n", html.EscapeString(getStrAttr(n.Attrs, "src")), html.EscapeString(getStrAttr(n.Attrs, "alt")))
+		src := SanitizeSafeURL(getStrAttr(n.Attrs, "src"), true)
+		if src == "" {
+			return ""
+		}
+		return fmt.Sprintf("<p><img src=\"%s\" alt=\"%s\" /></p>\n", html.EscapeString(src), html.EscapeString(getStrAttr(n.Attrs, "alt")))
 	case "bookmark":
-		u := html.EscapeString(getStrAttr(n.Attrs, "url"))
+		rawURL := SanitizeSafeURL(getStrAttr(n.Attrs, "url"), false)
 		t := html.EscapeString(getStrAttr(n.Attrs, "title"))
-		return fmt.Sprintf("<p><a href=\"%s\">🔗 %s</a></p>\n", u, t)
+		if rawURL == "" {
+			return fmt.Sprintf("<p>🔗 %s</p>\n", t)
+		}
+		return fmt.Sprintf("<p><a href=\"%s\">🔗 %s</a></p>\n", html.EscapeString(rawURL), t)
+	case "fileBlock":
+		rawURL := SanitizeSafeURL(getStrAttr(n.Attrs, "url"), false)
+		name := html.EscapeString(getStrAttr(n.Attrs, "name", "filename"))
+		if rawURL == "" {
+			return fmt.Sprintf("<p>📎 %s</p>\n", name)
+		}
+		return fmt.Sprintf("<p><a href=\"%s\">📎 %s</a></p>\n", html.EscapeString(rawURL), name)
 	case "table":
 		var b strings.Builder
 		b.WriteString("<table>\n")
@@ -248,7 +279,9 @@ func inlineToHTML(nodes []TipTapNode) string {
 				case "code":
 					txt = "<code>" + txt + "</code>"
 				case "link":
-					txt = fmt.Sprintf(`<a href="%s">%s</a>`, html.EscapeString(getStrAttr(m.Attrs, "href")), txt)
+					if href := SanitizeSafeURL(getStrAttr(m.Attrs, "href"), false); href != "" {
+						txt = fmt.Sprintf(`<a href="%s">%s</a>`, html.EscapeString(href), txt)
+					}
 				}
 			}
 			b.WriteString(txt)
@@ -263,21 +296,117 @@ func inlineToHTML(nodes []TipTapNode) string {
 	return b.String()
 }
 
+type markdownFrontmatter struct {
+	Title   string
+	Summary string
+	Tags    []string
+}
+
+func parseYAMLFrontmatter(content string) (markdownFrontmatter, string) {
+	var fm markdownFrontmatter
+	normalized := strings.ReplaceAll(content, "\r\n", "\n")
+	if !strings.HasPrefix(normalized, "---\n") {
+		return fm, content
+	}
+	rest := normalized[len("---\n"):]
+	lines := strings.Split(rest, "\n")
+	endIdx := -1
+	for i, line := range lines {
+		t := strings.TrimSpace(line)
+		if t == "---" || t == "..." {
+			endIdx = i
+			break
+		}
+	}
+	if endIdx < 0 {
+		return fm, content
+	}
+
+	fmLines := lines[:endIdx]
+	body := strings.TrimLeft(strings.Join(lines[endIdx+1:], "\n"), "\n")
+
+	unquote := func(v string) string {
+		v = strings.TrimSpace(v)
+		if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
+			return v[1 : len(v)-1]
+		}
+		return v
+	}
+
+	inTagsList := false
+	for _, rawLine := range fmLines {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if inTagsList && strings.HasPrefix(trimmed, "- ") {
+			tag := unquote(strings.TrimPrefix(trimmed, "- "))
+			if tag != "" {
+				fm.Tags = append(fm.Tags, tag)
+			}
+			continue
+		}
+		inTagsList = false
+		colon := strings.IndexByte(trimmed, ':')
+		if colon <= 0 {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(trimmed[:colon]))
+		val := strings.TrimSpace(trimmed[colon+1:])
+		switch key {
+		case "title":
+			fm.Title = unquote(val)
+		case "summary", "description":
+			fm.Summary = unquote(val)
+		case "tags":
+			if val == "" {
+				inTagsList = true
+			} else if strings.HasPrefix(val, "[") && strings.HasSuffix(val, "]") {
+				inner := strings.TrimSpace(val[1 : len(val)-1])
+				if inner != "" {
+					for _, part := range strings.Split(inner, ",") {
+						tag := unquote(part)
+						if tag != "" {
+							fm.Tags = append(fm.Tags, tag)
+						}
+					}
+				}
+			} else {
+				for _, part := range strings.Split(val, ",") {
+					tag := unquote(part)
+					if tag != "" {
+						fm.Tags = append(fm.Tags, tag)
+					}
+				}
+			}
+		}
+	}
+	return fm, body
+}
+
 func (s *IOService) ImportMarkdownFiles(files []ImportedFile, parentID *string) (*ImportSummary, error) {
-	summary := &ImportSummary{}
+	summary := &ImportSummary{PageIDs: []string{}}
 	for _, f := range files {
 		title := strings.TrimSuffix(path.Base(strings.ReplaceAll(f.Filename, "\\", "/")), ".md")
 		title = strings.TrimSuffix(title, ".markdown")
 		if strings.TrimSpace(title) == "" {
 			title = "导入文档"
 		}
-		content := strings.TrimSpace(f.Content)
-		// Strip optional leading "# Title" if matching filename
-		lines := strings.Split(content, "\n")
+		content := strings.TrimSpace(strings.TrimPrefix(f.Content, "\ufeff"))
+		fm, body := parseYAMLFrontmatter(content)
+		if fm.Title != "" {
+			title = fm.Title
+		}
+		content = strings.TrimSpace(body)
+
+		// Strip optional leading "# Title"
+		lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
 		if len(lines) > 0 && strings.HasPrefix(lines[0], "# ") {
 			firstTitle := strings.TrimSpace(strings.TrimPrefix(lines[0], "# "))
 			if firstTitle != "" {
-				title = firstTitle
+				if fm.Title == "" {
+					title = firstTitle
+				}
 				content = strings.Join(lines[1:], "\n")
 			}
 		}
@@ -287,11 +416,18 @@ func (s *IOService) ImportMarkdownFiles(files []ImportedFile, parentID *string) 
 			Title:       title,
 			Icon:        "📄",
 			ContentJSON: doc,
+			Summary:     fm.Summary,
+			Tags:        fm.Tags,
 		})
-		if err == nil {
-			summary.PagesCreated++
-			summary.PageIDs = append(summary.PageIDs, p.ID)
+		if err != nil {
+			summary.Errors = append(summary.Errors, fmt.Sprintf("%s: %v", f.Filename, err))
+			continue
 		}
+		summary.PagesCreated++
+		summary.PageIDs = append(summary.PageIDs, p.ID)
+	}
+	if summary.PagesCreated == 0 && len(summary.Errors) > 0 {
+		return summary, errors.New(strings.Join(summary.Errors, "; "))
 	}
 	return summary, nil
 }
@@ -309,6 +445,11 @@ func cleanNotionName(name string) string {
 	return cleaned
 }
 
+// ImportNotionZipReader imports a Notion Markdown/CSV export archive from any io.ReaderAt (such as a streamed temp file).
+func (s *IOService) ImportNotionZipReader(r io.ReaderAt, size int64, parentID *string) (*ImportSummary, error) {
+	return s.ImportNotionZip(r, size, parentID)
+}
+
 // ImportNotionZip imports a Notion Markdown/CSV export archive, reconstructing hierarchy, assets, databases, and links.
 func (s *IOService) ImportNotionZip(r io.ReaderAt, size int64, parentID *string) (*ImportSummary, error) {
 	zr, err := zip.NewReader(r, size)
@@ -316,24 +457,37 @@ func (s *IOService) ImportNotionZip(r io.ReaderAt, size int64, parentID *string)
 		return nil, fmt.Errorf("无法解析 Zip 文件: %w", err)
 	}
 
-	// Unwrap nested Export-xxx.zip if Notion wrapped the export inside a single outer zip
+	// Unwrap nested Export-xxx.zip to a temp file on disk if Notion wrapped the export inside a single outer zip
 	if len(zr.File) == 1 && strings.HasSuffix(strings.ToLower(zr.File[0].Name), ".zip") {
 		rc, err := zr.File[0].Open()
 		if err != nil {
 			return nil, err
 		}
-		innerBytes, err := io.ReadAll(io.LimitReader(rc, 256*1024*1024))
-		_ = rc.Close()
+		tmpFile, err := os.CreateTemp("", "woqu-notion-inner-*.zip")
 		if err != nil {
+			_ = rc.Close()
 			return nil, err
 		}
-		zr, err = zip.NewReader(bytes.NewReader(innerBytes), int64(len(innerBytes)))
+		tmpPath := tmpFile.Name()
+		defer func() {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+		}()
+		written, copyErr := io.Copy(tmpFile, io.LimitReader(rc, maxNotionZipTotalBytes+1))
+		_ = rc.Close()
+		if copyErr != nil {
+			return nil, copyErr
+		}
+		if written > maxNotionZipTotalBytes {
+			return nil, errors.New("压缩包体积超过最大允许限制")
+		}
+		zr, err = zip.NewReader(tmpFile, written)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	summary := &ImportSummary{}
+	summary := &ImportSummary{PageIDs: []string{}}
 	assetURLMap := make(map[string]string) // zip path -> /uploads/...
 
 	type mdEntry struct {
@@ -351,13 +505,25 @@ func (s *IOService) ImportNotionZip(r io.ReaderAt, size int64, parentID *string)
 
 	var mdFiles []mdEntry
 	var csvFiles []csvEntry
+	var totalExtracted int64
 
 	for _, f := range zr.File {
-		if f.FileInfo().IsDir() {
+		if f.FileInfo().IsDir() || f.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
-		cleanPath := path.Clean(strings.ReplaceAll(f.Name, "\\", "/"))
-		if strings.HasPrefix(cleanPath, "../") || strings.Contains(cleanPath, "/../") {
+		slashPath := strings.ReplaceAll(f.Name, "\\", "/")
+		if strings.HasPrefix(slashPath, "/") {
+			continue
+		}
+		cleanPath := path.Clean(slashPath)
+		if cleanPath == "." || cleanPath == ".." || strings.HasPrefix(cleanPath, "../") || strings.Contains(cleanPath, "/../") || strings.HasPrefix(cleanPath, "/") {
+			continue
+		}
+		if strings.HasPrefix(cleanPath, "__MACOSX/") || cleanPath == "__MACOSX" {
+			continue
+		}
+		baseName := path.Base(cleanPath)
+		if strings.HasPrefix(baseName, "._") || baseName == ".DS_Store" {
 			continue
 		}
 		ext := strings.ToLower(path.Ext(cleanPath))
@@ -366,29 +532,38 @@ func (s *IOService) ImportNotionZip(r io.ReaderAt, size int64, parentID *string)
 		if err != nil {
 			continue
 		}
-		data, readErr := io.ReadAll(io.LimitReader(rc, 32*1024*1024))
+		remaining := maxNotionZipTotalBytes - totalExtracted
+		entryLimit := maxNotionZipEntryBytes
+		if remaining < entryLimit {
+			entryLimit = remaining
+		}
+		data, readErr := io.ReadAll(io.LimitReader(rc, entryLimit+1))
 		_ = rc.Close()
 		if readErr != nil {
 			continue
 		}
+		if int64(len(data)) > entryLimit {
+			return nil, errors.New("压缩包解压体积超过最大允许限制")
+		}
+		totalExtracted += int64(len(data))
 
 		switch ext {
 		case ".md", ".markdown":
 			mdFiles = append(mdFiles, mdEntry{
 				zipPath: cleanPath,
 				dir:     path.Dir(cleanPath),
-				title:   cleanNotionName(path.Base(cleanPath)),
-				content: string(data),
+				title:   cleanNotionName(baseName),
+				content: strings.TrimPrefix(string(data), "\ufeff"),
 			})
 		case ".csv":
 			csvFiles = append(csvFiles, csvEntry{
 				zipPath: cleanPath,
 				dir:     path.Dir(cleanPath),
-				title:   cleanNotionName(path.Base(cleanPath)),
-				content: string(data),
+				title:   cleanNotionName(baseName),
+				content: strings.TrimPrefix(string(data), "\ufeff"),
 			})
 		case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".pdf":
-			asset, err := s.assetSvc.SaveUpload(path.Base(cleanPath), "", nil, bytes.NewReader(data))
+			asset, err := s.assetSvc.SaveUpload(baseName, "", nil, bytes.NewReader(data))
 			if err == nil {
 				assetURLMap[cleanPath] = asset.URL
 				summary.AssetsImported++
@@ -400,10 +575,20 @@ func (s *IOService) ImportNotionZip(r io.ReaderAt, size int64, parentID *string)
 		return nil, errors.New("压缩包中未检测到 Markdown 或 CSV 文件")
 	}
 
+	// Process shallower Markdown files first so parent pages map their directory before child pages are placed.
+	sort.SliceStable(mdFiles, func(i, j int) bool {
+		di := strings.Count(mdFiles[i].zipPath, "/")
+		dj := strings.Count(mdFiles[j].zipPath, "/")
+		if di != dj {
+			return di < dj
+		}
+		return mdFiles[i].zipPath < mdFiles[j].zipPath
+	})
+
 	// Build folder hierarchy: map directory path -> created parent page ID
 	dirPageMap := map[string]*string{".": parentID}
 	ensureDir := func(dir string) *string {
-		if dir == "." || dir == "" {
+		if dir == "." || dir == "" || dir == "/" {
 			return parentID
 		}
 		if existing, ok := dirPageMap[dir]; ok {
@@ -413,6 +598,9 @@ func (s *IOService) ImportNotionZip(r io.ReaderAt, size int64, parentID *string)
 		curPath := ""
 		curParent := parentID
 		for _, part := range parts {
+			if part == "" || part == "." {
+				continue
+			}
 			if curPath == "" {
 				curPath = part
 			} else {
@@ -422,7 +610,6 @@ func (s *IOService) ImportNotionZip(r io.ReaderAt, size int64, parentID *string)
 				curParent = cached
 				continue
 			}
-			// Check if there is a markdown file at parent matching this folder name
 			folderTitle := cleanNotionName(part)
 			p, err := s.pageSvc.CreatePage(CreatePageInput{
 				ParentID: curParent,
@@ -455,6 +642,11 @@ func (s *IOService) ImportNotionZip(r io.ReaderAt, size int64, parentID *string)
 		})
 		if err == nil {
 			pathToPage[entry.zipPath] = p
+			stemPath := strings.TrimSuffix(entry.zipPath, path.Ext(entry.zipPath))
+			if _, exists := dirPageMap[stemPath]; !exists {
+				pid := p.ID
+				dirPageMap[stemPath] = &pid
+			}
 			summary.PagesCreated++
 			summary.PageIDs = append(summary.PageIDs, p.ID)
 		}

@@ -1,9 +1,11 @@
 package services
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -47,33 +49,104 @@ type CreatePageInput struct {
 	IsFullWidth bool            `json:"is_full_width"`
 }
 
+// ErrPageConflict indicates a page was modified concurrently since the client's last observed updated_at.
+var ErrPageConflict = errors.New("页面已被其他窗口更新，请刷新后重试")
+
+// PageConflictError carries the current server updated_at timestamp for optimistic concurrency recovery.
+type PageConflictError struct {
+	CurrentUpdatedAt string
+}
+
+func (e *PageConflictError) Error() string {
+	return ErrPageConflict.Error()
+}
+
+func (e *PageConflictError) Unwrap() error {
+	return ErrPageConflict
+}
+
 type UpdatePageInput struct {
-	ParentID    *string          `json:"parent_id"`
-	HasParentID bool             `json:"-"`
-	Title       *string          `json:"title"`
-	Icon        *string          `json:"icon"`
-	CoverURL    *string          `json:"cover_url"`
-	ContentJSON *json.RawMessage `json:"content_json"`
-	Summary     *string          `json:"summary"`
-	Tags        *[]string        `json:"tags"`
-	Properties  map[string]any   `json:"properties"`
-	IsFavorite  *bool            `json:"is_favorite"`
-	IsFullWidth *bool            `json:"is_full_width"`
-	VersionNote string           `json:"version_note"`
+	ParentID          *string          `json:"parent_id"`
+	HasParentID       bool             `json:"-"`
+	Title             *string          `json:"title"`
+	Icon              *string          `json:"icon"`
+	CoverURL          *string          `json:"cover_url"`
+	ContentJSON       *json.RawMessage `json:"content_json"`
+	Summary           *string          `json:"summary"`
+	Tags              *[]string        `json:"tags"`
+	Properties        map[string]any   `json:"properties"`
+	IsFavorite        *bool            `json:"is_favorite"`
+	IsFullWidth       *bool            `json:"is_full_width"`
+	VersionNote       string           `json:"version_note"`
+	ExpectedUpdatedAt *string          `json:"expected_updated_at,omitempty"`
+}
+
+// UpdatePageRequest is an alias for UpdatePageInput.
+type UpdatePageRequest = UpdatePageInput
+
+func validateContentJSON(raw json.RawMessage) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errors.New("content_json 必须是有效的 JSON 对象")
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return errors.New("content_json 格式无效")
+	}
+	return nil
 }
 
 func (s *PageService) CreatePage(in CreatePageInput) (*models.Page, error) {
-	conn := s.store.DB()
+	tx, err := s.store.DB().Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	p, err := s.createPageTx(tx, in)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	s.syncPageLinksPostCommit(p.ID, p.ContentJSON)
+	s.notifyPageIndexed(p.ID)
+	return p, nil
+}
+
+func (s *PageService) createPageTx(tx *sql.Tx, in CreatePageInput) (*models.Page, error) {
+	if in.ParentID != nil {
+		pid := strings.TrimSpace(*in.ParentID)
+		if pid == "" {
+			in.ParentID = nil
+		} else {
+			in.ParentID = &pid
+			parent, err := s.getPageTx(tx, pid)
+			if err != nil {
+				return nil, errors.New("父页面不存在")
+			}
+			if parent.IsTrashed {
+				return nil, errors.New("无法在已删除的页面下创建子页面")
+			}
+			if parent.DatabaseID != nil {
+				return nil, errors.New("无法在数据库条目下创建子页面")
+			}
+		}
+	}
+
 	id := uuid.NewString()
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := time.Now().UTC().Format(utcNanoLayout)
 
 	title := strings.TrimSpace(in.Title)
 	if title == "" {
 		title = "无标题"
 	}
 	contentRaw := in.ContentJSON
-	if len(contentRaw) == 0 {
+	if len(bytes.TrimSpace(contentRaw)) == 0 {
 		contentRaw = json.RawMessage(`{"type":"doc","content":[{"type":"paragraph"}]}`)
+	} else if err := validateContentJSON(contentRaw); err != nil {
+		return nil, err
 	}
 	tags := in.Tags
 	if tags == nil {
@@ -88,10 +161,12 @@ func (s *PageService) CreatePage(in CreatePageInput) (*models.Page, error) {
 	plainText := ExtractPlainText(contentRaw)
 
 	var maxPos sql.NullFloat64
-	if in.ParentID == nil {
-		_ = conn.QueryRow(`SELECT MAX(position) FROM pages WHERE parent_id IS NULL AND database_id IS NULL AND is_trashed = 0`).Scan(&maxPos)
+	if in.DatabaseID != nil {
+		_ = tx.QueryRow(`SELECT MAX(position) FROM pages WHERE database_id = ? AND is_trashed = 0`, *in.DatabaseID).Scan(&maxPos)
+	} else if in.ParentID == nil {
+		_ = tx.QueryRow(`SELECT MAX(position) FROM pages WHERE parent_id IS NULL AND database_id IS NULL AND is_trashed = 0`).Scan(&maxPos)
 	} else {
-		_ = conn.QueryRow(`SELECT MAX(position) FROM pages WHERE parent_id = ? AND is_trashed = 0`, *in.ParentID).Scan(&maxPos)
+		_ = tx.QueryRow(`SELECT MAX(position) FROM pages WHERE parent_id = ? AND is_trashed = 0`, *in.ParentID).Scan(&maxPos)
 	}
 	pos := 1000.0
 	if maxPos.Valid {
@@ -107,7 +182,7 @@ func (s *PageService) CreatePage(in CreatePageInput) (*models.Page, error) {
 		isFullInt = 1
 	}
 
-	_, err := conn.Exec(`
+	_, err := tx.Exec(`
 		INSERT INTO pages (
 			id, parent_id, database_id, title, icon, cover_url, is_database,
 			content_json, plain_text, summary, tags_json, properties_json,
@@ -120,12 +195,23 @@ func (s *PageService) CreatePage(in CreatePageInput) (*models.Page, error) {
 		return nil, err
 	}
 
-	s.syncIndexes(id, title, plainText, in.Summary, tags, contentRaw)
-	return s.GetPage(id)
+	if err := s.syncPageFTSAndChunksTx(tx, id, title, plainText, in.Summary, tags, contentRaw, now); err != nil {
+		return nil, err
+	}
+	return s.getPageTx(tx, id)
+}
+
+func (s *PageService) getPageTx(tx *sql.Tx, id string) (*models.Page, error) {
+	row := tx.QueryRow(`
+		SELECT id, parent_id, database_id, title, icon, cover_url, is_database,
+		       content_json, plain_text, summary, tags_json, properties_json,
+		       position, is_favorite, is_full_width, is_trashed, trashed_at, created_at, updated_at
+		FROM pages WHERE id = ?`, id)
+	return scanPage(row)
 }
 
 func (s *PageService) GetPage(id string) (*models.Page, error) {
-	row := s.store.DB().QueryRow(`
+	row := s.store.ReadDB().QueryRow(`
 		SELECT id, parent_id, database_id, title, icon, cover_url, is_database,
 		       content_json, plain_text, summary, tags_json, properties_json,
 		       position, is_favorite, is_full_width, is_trashed, trashed_at, created_at, updated_at
@@ -174,7 +260,7 @@ func scanPage(scanner interface{ Scan(dest ...any) error }) (*models.Page, error
 
 // ListTree returns standalone pages (not database rows) for the sidebar navigation tree.
 func (s *PageService) ListTree() ([]models.PageTreeItem, error) {
-	rows, err := s.store.DB().Query(`
+	rows, err := s.store.ReadDB().Query(`
 		SELECT id, parent_id, database_id, title, icon, is_database, position, is_favorite, updated_at
 		FROM pages
 		WHERE is_trashed = 0 AND database_id IS NULL
@@ -210,7 +296,7 @@ func (s *PageService) ListTree() ([]models.PageTreeItem, error) {
 
 // ListAllSummaries returns all non-trashed pages (including database rows) for mentions and quick switcher.
 func (s *PageService) ListAllSummaries() ([]models.PageTreeItem, error) {
-	rows, err := s.store.DB().Query(`
+	rows, err := s.store.ReadDB().Query(`
 		SELECT id, parent_id, database_id, title, icon, is_database, position, is_favorite, updated_at
 		FROM pages
 		WHERE is_trashed = 0
@@ -245,14 +331,79 @@ func (s *PageService) ListAllSummaries() ([]models.PageTreeItem, error) {
 }
 
 func (s *PageService) UpdatePage(id string, in UpdatePageInput) (*models.Page, error) {
-	existing, err := s.GetPage(id)
+	if in.ContentJSON != nil {
+		if err := validateContentJSON(*in.ContentJSON); err != nil {
+			return nil, err
+		}
+	}
+	// Fast pre-check before taking an auto-snapshot so stale writes do not pollute version history.
+	if in.ExpectedUpdatedAt != nil {
+		if expected := strings.TrimSpace(*in.ExpectedUpdatedAt); expected != "" {
+			var currentUpdatedAt string
+			err := s.store.DB().QueryRow(`SELECT updated_at FROM pages WHERE id = ?`, id).Scan(&currentUpdatedAt)
+			if err != nil {
+				return nil, err
+			}
+			if currentUpdatedAt != expected {
+				return nil, &PageConflictError{CurrentUpdatedAt: currentUpdatedAt}
+			}
+		}
+	}
+	// Capture an auto snapshot before significant edits (debounced in VersionService)
+	if in.ContentJSON != nil || in.Title != nil {
+		if _, snapErr := s.versionSvc.SaveSnapshot(id, "auto", in.VersionNote); snapErr != nil && !errors.Is(snapErr, sql.ErrNoRows) {
+			slog.Warn("failed to save auto page version snapshot", "page_id", id, "err", snapErr)
+		}
+	}
+
+	tx, err := s.store.DB().Begin()
 	if err != nil {
 		return nil, err
 	}
+	defer tx.Rollback()
 
-	// Capture an auto snapshot before significant edits (debounced in VersionService)
-	if in.ContentJSON != nil || in.Title != nil {
-		_, _ = s.versionSvc.SaveSnapshot(id, "auto", in.VersionNote)
+	p, indexesDirty, err := s.updatePageTx(tx, id, in)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	if indexesDirty {
+		s.syncPageLinksPostCommit(p.ID, p.ContentJSON)
+		s.notifyPageIndexed(p.ID)
+	}
+	return p, nil
+}
+
+func (s *PageService) updatePageTx(tx *sql.Tx, id string, in UpdatePageInput) (*models.Page, bool, error) {
+	existing, err := s.getPageTx(tx, id)
+	if err != nil {
+		return nil, false, err
+	}
+	if in.ExpectedUpdatedAt != nil {
+		if expected := strings.TrimSpace(*in.ExpectedUpdatedAt); expected != "" && existing.UpdatedAt != expected {
+			return nil, false, &PageConflictError{CurrentUpdatedAt: existing.UpdatedAt}
+		}
+	}
+
+	parentID := existing.ParentID
+	if in.HasParentID {
+		var normalizedParent *string
+		if in.ParentID != nil && strings.TrimSpace(*in.ParentID) != "" {
+			pid := strings.TrimSpace(*in.ParentID)
+			normalizedParent = &pid
+		}
+		if err := s.validateMoveParentTx(tx, id, existing, normalizedParent); err != nil {
+			return nil, false, err
+		}
+		parentID = normalizedParent
+	}
+
+	if in.ContentJSON != nil {
+		if err := validateContentJSON(*in.ContentJSON); err != nil {
+			return nil, false, err
+		}
 	}
 
 	title := existing.Title
@@ -269,10 +420,6 @@ func (s *PageService) UpdatePage(id string, in UpdatePageInput) (*models.Page, e
 	coverURL := existing.CoverURL
 	if in.CoverURL != nil {
 		coverURL = *in.CoverURL
-	}
-	parentID := existing.ParentID
-	if in.HasParentID {
-		parentID = in.ParentID
 	}
 	contentRaw := existing.ContentJSON
 	plainText := existing.PlainText
@@ -299,6 +446,14 @@ func (s *PageService) UpdatePage(id string, in UpdatePageInput) (*models.Page, e
 			props[k] = v
 		}
 	}
+	if existing.DatabaseID != nil && in.Title != nil {
+		var schemaStr string
+		if err := tx.QueryRow(`SELECT schema_json FROM databases WHERE id = ?`, *existing.DatabaseID).Scan(&schemaStr); err == nil {
+			var schema []models.PropertySchema
+			_ = json.Unmarshal([]byte(schemaStr), &schema)
+			props[findTitlePropID(schema)] = title
+		}
+	}
 	isFav := existing.IsFavorite
 	if in.IsFavorite != nil {
 		isFav = *in.IsFavorite
@@ -310,7 +465,7 @@ func (s *PageService) UpdatePage(id string, in UpdatePageInput) (*models.Page, e
 
 	tagsBytes, _ := json.Marshal(tags)
 	propsBytes, _ := json.Marshal(props)
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := time.Now().UTC().Format(utcNanoLayout)
 
 	isFavInt := 0
 	if isFav {
@@ -321,7 +476,7 @@ func (s *PageService) UpdatePage(id string, in UpdatePageInput) (*models.Page, e
 		isFullInt = 1
 	}
 
-	_, err = s.store.DB().Exec(`
+	_, err = tx.Exec(`
 		UPDATE pages SET
 			parent_id = ?, title = ?, icon = ?, cover_url = ?,
 			content_json = ?, plain_text = ?, summary = ?, tags_json = ?, properties_json = ?,
@@ -331,35 +486,129 @@ func (s *PageService) UpdatePage(id string, in UpdatePageInput) (*models.Page, e
 		string(contentRaw), plainText, summary, string(tagsBytes), string(propsBytes),
 		isFavInt, isFullInt, now, id)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
-	if existing.IsDatabase && in.Title != nil {
-		_, _ = s.store.DB().Exec(`UPDATE databases SET title = ?, icon = ?, updated_at = ? WHERE page_id = ?`, title, icon, now, id)
-	}
-	if existing.IsDatabase && in.Icon != nil {
-		_, _ = s.store.DB().Exec(`UPDATE databases SET icon = ?, updated_at = ? WHERE page_id = ?`, icon, now, id)
-	}
-
-	if contentChanged || in.Title != nil || in.Summary != nil || in.Tags != nil {
-		s.syncIndexes(id, title, plainText, summary, tags, contentRaw)
+	if existing.IsDatabase && (in.Title != nil || in.Icon != nil) {
+		if _, err := tx.Exec(`UPDATE databases SET title = ?, icon = ?, updated_at = ? WHERE page_id = ? AND is_inline = 0`, title, icon, now, id); err != nil {
+			return nil, false, err
+		}
 	}
 
-	return s.GetPage(id)
+	indexesDirty := contentChanged || in.Title != nil || in.Summary != nil || in.Tags != nil
+	if indexesDirty {
+		if err := s.syncPageFTSAndChunksTx(tx, id, title, plainText, summary, tags, contentRaw, now); err != nil {
+			return nil, false, err
+		}
+	}
+
+	updated, err := s.getPageTx(tx, id)
+	if err != nil {
+		return nil, false, err
+	}
+	return updated, indexesDirty, nil
+}
+
+func (s *PageService) validateMoveParentTx(tx *sql.Tx, id string, existing *models.Page, newParentID *string) error {
+	if existing.IsTrashed {
+		return errors.New("回收站中的页面无法移动")
+	}
+	if existing.DatabaseID != nil && newParentID != nil {
+		return errors.New("数据库条目不支持移动到页面树")
+	}
+	if newParentID == nil {
+		return nil
+	}
+	targetID := strings.TrimSpace(*newParentID)
+	if targetID == id {
+		return errors.New("cannot move a page inside itself")
+	}
+	parent, err := s.getPageTx(tx, targetID)
+	if err != nil {
+		return errors.New("目标父页面不存在")
+	}
+	if parent.IsTrashed {
+		return errors.New("不能移动到已删除的页面下")
+	}
+	if parent.DatabaseID != nil {
+		return errors.New("不能移动到数据库条目下")
+	}
+	if s.isDescendantTx(tx, targetID, id) {
+		return errors.New("cannot move a page into its own descendant")
+	}
+	return nil
+}
+
+func (s *PageService) isDescendantTx(tx *sql.Tx, candidateID, ancestorID string) bool {
+	curr := candidateID
+	visited := map[string]bool{}
+	for curr != "" {
+		if curr == ancestorID {
+			return true
+		}
+		if visited[curr] {
+			break
+		}
+		visited[curr] = true
+		var parent sql.NullString
+		err := tx.QueryRow(`SELECT parent_id FROM pages WHERE id = ?`, curr).Scan(&parent)
+		if err != nil || !parent.Valid {
+			break
+		}
+		curr = parent.String
+	}
+	return false
+}
+
+func (s *PageService) validateMoveParent(id string, existing *models.Page, newParentID *string) error {
+	if existing.IsTrashed {
+		return errors.New("回收站中的页面无法移动")
+	}
+	if existing.DatabaseID != nil && newParentID != nil {
+		return errors.New("数据库条目不支持移动到页面树")
+	}
+	if newParentID == nil {
+		return nil
+	}
+	targetID := strings.TrimSpace(*newParentID)
+	if targetID == id {
+		return errors.New("cannot move a page inside itself")
+	}
+	parent, err := s.GetPage(targetID)
+	if err != nil {
+		return errors.New("目标父页面不存在")
+	}
+	if parent.IsTrashed {
+		return errors.New("不能移动到已删除的页面下")
+	}
+	if parent.DatabaseID != nil {
+		return errors.New("不能移动到数据库条目下")
+	}
+	if s.isDescendant(targetID, id) {
+		return errors.New("cannot move a page into its own descendant")
+	}
+	return nil
 }
 
 func (s *PageService) MovePage(id string, newParentID *string, newPosition float64) error {
-	if newParentID != nil && *newParentID == id {
-		return errors.New("cannot move a page inside itself")
+	existing, err := s.GetPage(id)
+	if err != nil {
+		return err
 	}
-	if newParentID != nil {
-		if s.isDescendant(*newParentID, id) {
-			return errors.New("cannot move a page into its own descendant")
-		}
+	if existing.DatabaseID != nil {
+		return errors.New("数据库条目不支持在页面树中移动")
 	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	_, err := s.store.DB().Exec(`UPDATE pages SET parent_id = ?, position = ?, updated_at = ? WHERE id = ?`,
-		newParentID, newPosition, now, id)
+	var normalizedParent *string
+	if newParentID != nil && strings.TrimSpace(*newParentID) != "" {
+		pid := strings.TrimSpace(*newParentID)
+		normalizedParent = &pid
+	}
+	if err := s.validateMoveParent(id, existing, normalizedParent); err != nil {
+		return err
+	}
+	now := time.Now().UTC().Format(utcNanoLayout)
+	_, err = s.store.DB().Exec(`UPDATE pages SET parent_id = ?, position = ?, updated_at = ? WHERE id = ?`,
+		normalizedParent, newPosition, now, id)
 	return err
 }
 
@@ -389,6 +638,27 @@ func (s *PageService) DuplicatePage(id string) (*models.Page, error) {
 	if err != nil {
 		return nil, err
 	}
+	if orig.IsTrashed {
+		return nil, errors.New("无法复制回收站中的页面")
+	}
+	if orig.IsDatabase {
+		return nil, errors.New("暂不支持直接复制多维数据库页面")
+	}
+	propsCopy := cloneMap(orig.Properties)
+	if orig.DatabaseID != nil {
+		// Clear relation properties on direct duplicate so one-sided orphan links are not created
+		var schemaStr string
+		if err := s.store.DB().QueryRow(`SELECT schema_json FROM databases WHERE id = ?`, *orig.DatabaseID).Scan(&schemaStr); err == nil {
+			var schema []models.PropertySchema
+			_ = json.Unmarshal([]byte(schemaStr), &schema)
+			for _, prop := range schema {
+				if prop.Type == "relation" {
+					delete(propsCopy, prop.ID)
+				}
+			}
+			propsCopy[findTitlePropID(schema)] = orig.Title + " (副本)"
+		}
+	}
 	return s.CreatePage(CreatePageInput{
 		ParentID:    orig.ParentID,
 		DatabaseID:  orig.DatabaseID,
@@ -398,25 +668,107 @@ func (s *PageService) DuplicatePage(id string) (*models.Page, error) {
 		ContentJSON: orig.ContentJSON,
 		Summary:     orig.Summary,
 		Tags:        orig.Tags,
+		Properties:  propsCopy,
 		IsFullWidth: orig.IsFullWidth,
 	})
 }
 
+func (s *PageService) collectDatabaseAndRowIDs(pageIDs []string) []string {
+	seen := make(map[string]bool, len(pageIDs))
+	all := make([]string, 0, len(pageIDs))
+	for _, pid := range pageIDs {
+		if !seen[pid] {
+			seen[pid] = true
+			all = append(all, pid)
+		}
+	}
+
+	conn := s.store.DB()
+	for i := 0; i < len(all); i++ {
+		pid := all[i]
+		rows, err := conn.Query(`SELECT id FROM databases WHERE page_id = ?`, pid)
+		if err != nil {
+			continue
+		}
+		var dbIDs []string
+		for rows.Next() {
+			var did string
+			if err := rows.Scan(&did); err == nil {
+				dbIDs = append(dbIDs, did)
+			}
+		}
+		_ = rows.Close()
+
+		for _, did := range dbIDs {
+			rRows, err := conn.Query(`SELECT id FROM pages WHERE database_id = ?`, did)
+			if err != nil {
+				continue
+			}
+			var rowIDs []string
+			for rRows.Next() {
+				var rid string
+				if err := rRows.Scan(&rid); err == nil {
+					rowIDs = append(rowIDs, rid)
+				}
+			}
+			_ = rRows.Close()
+
+			for _, rid := range rowIDs {
+				if !seen[rid] {
+					for _, subID := range s.collectSubtreeIDs(rid) {
+						if !seen[subID] {
+							seen[subID] = true
+							all = append(all, subID)
+						}
+					}
+				}
+			}
+		}
+	}
+	return all
+}
+
 func (s *PageService) SoftDelete(id string) error {
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	ids := s.collectSubtreeIDs(id)
+	root, err := s.GetPage(id)
+	if err != nil {
+		return err
+	}
+	if root.IsTrashed {
+		return nil
+	}
+
+	now := time.Now().UTC().Format(utcNanoLayout)
+	subtree := s.collectSubtreeIDs(id)
+	allIDs := s.collectDatabaseAndRowIDs(subtree)
+
 	tx, err := s.store.DB().Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 
-	for _, pid := range ids {
-		if _, err := tx.Exec(`UPDATE pages SET is_trashed = 1, trashed_at = ? WHERE id = ?`, now, pid); err != nil {
+	var trashedRowTargets []deletedRowRef
+	for _, pid := range allIDs {
+		var dbID sql.NullString
+		var isTrashed int
+		if err := tx.QueryRow(`SELECT database_id, is_trashed FROM pages WHERE id = ?`, pid).Scan(&dbID, &isTrashed); err != nil {
+			continue
+		}
+		if isTrashed == 0 && dbID.Valid && dbID.String != "" {
+			trashedRowTargets = append(trashedRowTargets, deletedRowRef{rowID: pid, databaseID: dbID.String})
+		}
+		if _, err := tx.Exec(`UPDATE pages SET is_trashed = 1, trashed_at = ? WHERE id = ? AND is_trashed = 0`, now, pid); err != nil {
 			return err
 		}
-		_, _ = tx.Exec(`DELETE FROM pages_fts WHERE page_id = ?`, pid)
+		if _, err := tx.Exec(`DELETE FROM pages_fts WHERE page_id = ?`, pid); err != nil {
+			return err
+		}
 	}
+
+	if err := cleanupIncomingRelationsTx(tx, trashedRowTargets, now); err != nil {
+		return err
+	}
+
 	return tx.Commit()
 }
 
@@ -474,6 +826,25 @@ func (s *PageService) RestorePage(id string) (*models.Page, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !p.IsTrashed {
+		return p, nil
+	}
+	if p.DatabaseID != nil {
+		var dbExists int
+		var hostTrashed sql.NullInt64
+		err := s.store.DB().QueryRow(`
+			SELECT 1, p.is_trashed
+			FROM databases d
+			LEFT JOIN pages p ON p.id = d.page_id
+			WHERE d.id = ?`, *p.DatabaseID).Scan(&dbExists, &hostTrashed)
+		if err != nil {
+			return nil, errors.New("关联的数据库已不存在，无法恢复条目")
+		}
+		if hostTrashed.Valid && hostTrashed.Int64 == 1 {
+			return nil, errors.New("请先恢复所属的多维数据库，再恢复此条目")
+		}
+	}
+
 	parentID := p.ParentID
 	if parentID != nil {
 		var parentTrashed int
@@ -482,25 +853,146 @@ func (s *PageService) RestorePage(id string) (*models.Page, error) {
 			parentID = nil
 		}
 	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	_, err = s.store.DB().Exec(`UPDATE pages SET is_trashed = 0, trashed_at = NULL, parent_id = ?, updated_at = ? WHERE id = ?`,
-		parentID, now, id)
+
+	// Collect subtree descendants (and associated database rows) trashed in the same SoftDelete batch
+	restoreIDs := []string{id}
+	if p.TrashedAt != nil && *p.TrashedAt != "" {
+		seen := map[string]bool{id: true}
+		queue := []string{id}
+		conn := s.store.DB()
+		for len(queue) > 0 {
+			curr := queue[0]
+			queue = queue[1:]
+
+			childRows, err := conn.Query(`SELECT id FROM pages WHERE parent_id = ? AND is_trashed = 1 AND trashed_at = ?`, curr, *p.TrashedAt)
+			if err == nil {
+				var cids []string
+				for childRows.Next() {
+					var cid string
+					if err := childRows.Scan(&cid); err == nil {
+						cids = append(cids, cid)
+					}
+				}
+				_ = childRows.Close()
+				for _, cid := range cids {
+					if !seen[cid] {
+						seen[cid] = true
+						restoreIDs = append(restoreIDs, cid)
+						queue = append(queue, cid)
+					}
+				}
+			}
+
+			dbRows, err := conn.Query(`SELECT id FROM databases WHERE page_id = ?`, curr)
+			if err == nil {
+				var dbIDs []string
+				for dbRows.Next() {
+					var did string
+					if err := dbRows.Scan(&did); err == nil {
+						dbIDs = append(dbIDs, did)
+					}
+				}
+				_ = dbRows.Close()
+				for _, did := range dbIDs {
+					rRows, err := conn.Query(`SELECT id FROM pages WHERE database_id = ? AND is_trashed = 1 AND trashed_at = ?`, did, *p.TrashedAt)
+					if err == nil {
+						var rids []string
+						for rRows.Next() {
+							var rid string
+							if err := rRows.Scan(&rid); err == nil {
+								rids = append(rids, rid)
+							}
+						}
+						_ = rRows.Close()
+						for _, rid := range rids {
+							if !seen[rid] {
+								seen[rid] = true
+								restoreIDs = append(restoreIDs, rid)
+								queue = append(queue, rid)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	now := time.Now().UTC().Format(utcNanoLayout)
+	tx, err := s.store.DB().Begin()
 	if err != nil {
 		return nil, err
 	}
-	restored, err := s.GetPage(id)
-	if err != nil {
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(`UPDATE pages SET is_trashed = 0, trashed_at = NULL, parent_id = ?, updated_at = ? WHERE id = ?`,
+		parentID, now, id); err != nil {
 		return nil, err
 	}
-	s.syncIndexes(restored.ID, restored.Title, restored.PlainText, restored.Summary, restored.Tags, restored.ContentJSON)
-	return restored, nil
+	for _, rid := range restoreIDs[1:] {
+		if _, err := tx.Exec(`UPDATE pages SET is_trashed = 0, trashed_at = NULL, updated_at = ? WHERE id = ?`,
+			now, rid); err != nil {
+			return nil, err
+		}
+	}
+
+	for _, rid := range restoreIDs {
+		if err := resyncRestoredRowRelationsTx(tx, rid, now); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	for _, rid := range restoreIDs {
+		if rp, err := s.GetPage(rid); err == nil {
+			s.syncIndexes(rp.ID, rp.Title, rp.PlainText, rp.Summary, rp.Tags, rp.ContentJSON)
+		}
+	}
+
+	return s.GetPage(id)
 }
 
 func (s *PageService) PermanentDelete(id string) error {
-	conn := s.store.DB()
-	_, _ = conn.Exec(`DELETE FROM pages_fts WHERE page_id = ?`, id)
-	_, err := conn.Exec(`DELETE FROM pages WHERE id = ?`, id)
-	return err
+	if _, err := s.GetPage(id); err != nil {
+		return err
+	}
+
+	subtree := s.collectSubtreeIDs(id)
+	allIDs := s.collectDatabaseAndRowIDs(subtree)
+	now := time.Now().UTC().Format(utcNanoLayout)
+
+	tx, err := s.store.DB().Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var rowTargets []deletedRowRef
+	for _, pid := range allIDs {
+		var dbID sql.NullString
+		if err := tx.QueryRow(`SELECT database_id FROM pages WHERE id = ?`, pid).Scan(&dbID); err == nil {
+			if dbID.Valid && dbID.String != "" {
+				rowTargets = append(rowTargets, deletedRowRef{rowID: pid, databaseID: dbID.String})
+			}
+		}
+	}
+	if err := cleanupIncomingRelationsTx(tx, rowTargets, now); err != nil {
+		return err
+	}
+
+	// Delete in reverse order (leaves/rows first, parent/database pages last)
+	for i := len(allIDs) - 1; i >= 0; i-- {
+		pid := allIDs[i]
+		if _, err := tx.Exec(`DELETE FROM pages_fts WHERE page_id = ?`, pid); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM pages WHERE id = ?`, pid); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *PageService) RestoreVersion(pageID, versionID string) (*models.Page, error) {
@@ -517,12 +1009,48 @@ func (s *PageService) RestoreVersion(pageID, versionID string) (*models.Page, er
 	})
 }
 
+func (s *PageService) notifyPageIndexed(pageID string) {
+	if s.onPageIndexed != nil {
+		s.onPageIndexed(pageID)
+	}
+}
+
+func (s *PageService) syncPageLinksPostCommit(pageID string, contentRaw json.RawMessage) {
+	if s.linkSvc != nil {
+		if err := s.linkSvc.SyncPageLinks(pageID, contentRaw); err != nil {
+			slog.Warn("failed to sync page links", "page_id", pageID, "err", err)
+		}
+	}
+}
+
 func (s *PageService) syncIndexes(pageID, title, plainText, summary string, tags []string, contentRaw json.RawMessage) {
-	conn := s.store.DB()
+	s.syncPageCoreIndexes(pageID, title, plainText, summary, tags, contentRaw)
+	s.notifyPageIndexed(pageID)
+}
+
+func (s *PageService) syncPageCoreIndexes(pageID, title, plainText, summary string, tags []string, contentRaw json.RawMessage) {
+	now := time.Now().UTC().Format(utcNanoLayout)
+	tx, err := s.store.DB().Begin()
+	if err != nil {
+		slog.Warn("failed to begin transaction for page index sync", "page_id", pageID, "err", err)
+	} else {
+		if err := s.syncPageFTSAndChunksTx(tx, pageID, title, plainText, summary, tags, contentRaw, now); err != nil {
+			_ = tx.Rollback()
+			slog.Warn("failed to sync FTS and chunks", "page_id", pageID, "err", err)
+		} else if err := tx.Commit(); err != nil {
+			slog.Warn("failed to commit page index sync", "page_id", pageID, "err", err)
+		}
+	}
+	s.syncPageLinksPostCommit(pageID, contentRaw)
+}
+
+func (s *PageService) syncPageFTSAndChunksTx(tx *sql.Tx, pageID, title, plainText, summary string, tags []string, contentRaw json.RawMessage, now string) error {
 	tagsStr := strings.Join(tags, " ")
 
-	_, _ = conn.Exec(`DELETE FROM pages_fts WHERE page_id = ?`, pageID)
-	_, _ = conn.Exec(`
+	if _, err := tx.Exec(`DELETE FROM pages_fts WHERE page_id = ?`, pageID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
 		INSERT INTO pages_fts (page_id, title_seg, content_seg, summary_seg, tags_seg)
 		VALUES (?, ?, ?, ?, ?)`,
 		pageID,
@@ -530,20 +1058,14 @@ func (s *PageService) syncIndexes(pageID, title, plainText, summary string, tags
 		db.SegmentCJK(plainText),
 		db.SegmentCJK(summary),
 		db.SegmentCJK(tagsStr),
-	)
-
-	if s.linkSvc != nil {
-		_ = s.linkSvc.SyncPageLinks(pageID, contentRaw)
+	); err != nil {
+		return err
 	}
 
-	s.syncPageChunks(pageID, title, contentRaw)
-	if s.onPageIndexed != nil {
-		s.onPageIndexed(pageID)
-	}
+	return s.syncPageChunksTx(tx, pageID, title, contentRaw, now)
 }
 
-func (s *PageService) syncPageChunks(pageID, title string, contentRaw json.RawMessage) {
-	conn := s.store.DB()
+func (s *PageService) syncPageChunksTx(tx *sql.Tx, pageID, title string, contentRaw json.RawMessage, now string) error {
 	chunks := ExtractChunks(title, contentRaw)
 
 	// Load existing embeddings keyed by content so unchanged chunks keep their vectors
@@ -552,25 +1074,27 @@ func (s *PageService) syncPageChunks(pageID, title string, contentRaw json.RawMe
 		dim   int
 		model string
 	})
-	rows, err := conn.Query(`SELECT content, embedding_blob, embedding_dim, embedding_model FROM page_chunks WHERE page_id = ? AND embedding_dim > 0`, pageID)
-	if err == nil {
-		for rows.Next() {
-			var content, model string
-			var blob []byte
-			var dim int
-			if err := rows.Scan(&content, &blob, &dim, &model); err == nil && len(blob) > 0 {
-				existing[content] = struct {
-					blob  []byte
-					dim   int
-					model string
-				}{blob: blob, dim: dim, model: model}
-			}
-		}
-		_ = rows.Close()
+	rows, err := tx.Query(`SELECT content, embedding_blob, embedding_dim, embedding_model FROM page_chunks WHERE page_id = ? AND embedding_dim > 0`, pageID)
+	if err != nil {
+		return err
 	}
+	for rows.Next() {
+		var content, model string
+		var blob []byte
+		var dim int
+		if err := rows.Scan(&content, &blob, &dim, &model); err == nil && len(blob) > 0 {
+			existing[content] = struct {
+				blob  []byte
+				dim   int
+				model string
+			}{blob: blob, dim: dim, model: model}
+		}
+	}
+	_ = rows.Close()
 
-	_, _ = conn.Exec(`DELETE FROM page_chunks WHERE page_id = ?`, pageID)
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := tx.Exec(`DELETE FROM page_chunks WHERE page_id = ?`, pageID); err != nil {
+		return err
+	}
 	for _, c := range chunks {
 		var blob []byte
 		var dim int
@@ -580,11 +1104,14 @@ func (s *PageService) syncPageChunks(pageID, title string, contentRaw json.RawMe
 			dim = hit.dim
 			model = hit.model
 		}
-		_, _ = conn.Exec(`
+		if _, err := tx.Exec(`
 			INSERT INTO page_chunks (id, page_id, chunk_index, heading_path, content, embedding_blob, embedding_dim, embedding_model, updated_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			uuid.NewString(), pageID, c.ChunkIndex, c.HeadingPath, c.Content, blob, dim, model, now)
+			uuid.NewString(), pageID, c.ChunkIndex, c.HeadingPath, c.Content, blob, dim, model, now); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // ReindexFTS rebuilds pages_fts and page_chunks for all non-trashed pages.
@@ -608,7 +1135,7 @@ func (s *PageService) ReindexAllFTS() error {
 	for _, r := range list {
 		var tags []string
 		_ = json.Unmarshal([]byte(r.tagsStr), &tags)
-		s.syncIndexes(r.id, r.title, r.plain, r.summary, tags, json.RawMessage(r.contentStr))
+		s.syncPageCoreIndexes(r.id, r.title, r.plain, r.summary, tags, json.RawMessage(r.contentStr))
 	}
 	return nil
 }
