@@ -32,7 +32,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
     -o /woqu ./cmd/woqu
 
 # Stage 3: Minimal Non-Root Runtime Image
-FROM alpine:3.21
+FROM alpine:3.24
 
 ARG VERSION=dev
 ARG COMMIT=none
